@@ -157,7 +157,8 @@ describe("pull request view", function()
     review.action("comment", { first, first + 2 })
     submit_float("Range comment")
     wait_for(function()
-      return #calls("gh\tapi\t--method\tPOST") > 0
+      local post = calls("gh\tapi\t--method\tPOST")[1]
+      return post and post.stdin
     end, "post")
     local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
     eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })
@@ -205,7 +206,8 @@ describe("pull request view", function()
     reset_log()
     submit_float("Visual")
     wait_for(function()
-      return #calls("gh\tapi\t--method\tPOST") > 0
+      local post = calls("gh\tapi\t--method\tPOST")[1]
+      return post and post.stdin
     end, "post")
     local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
     eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })

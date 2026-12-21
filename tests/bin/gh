@@ -6,12 +6,12 @@ fx="$here/fixtures"
 log="${PRW_TEST_LOG:?}"
 stdin=""
 if [ ! -t 0 ]; then stdin="$(cat)"; fi
-{
-  printf 'gh'
-  for a in "$@"; do printf '\t%s' "${a//$'\n'/ }"; done
-  printf '\n'
-  if [ -n "$stdin" ]; then printf 'STDIN\t%s\n' "$(printf '%s' "$stdin" | tr '\n' '\r')"; fi
-} >>"$log"
+# One write per call, so a reader never sees half an entry and parallel calls don't interleave.
+entry="gh"
+for a in "$@"; do entry+=$'\t'"${a//$'\n'/ }"; done
+entry+=$'\n'
+if [ -n "$stdin" ]; then entry+="STDIN"$'\t'"${stdin//$'\n'/$'\r'}"$'\n'; fi
+printf '%s' "$entry" >>"$log"
 if [ -n "${PRW_FAKE_GH_SLOW:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_SLOW"* ]]; then sleep 2; fi
 if [ -n "${PRW_FAKE_GH_FAIL:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_FAIL"* ]]; then
   echo '{"message":"Validation Failed"}'
