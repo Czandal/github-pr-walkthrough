@@ -20,6 +20,7 @@ M.STATUS_ICON = { added = "A", deleted = "D", modified = "M", renamed = "R" }
 ---@field hunk_rows integer[] 1-based header line of every hunk, ascending
 ---@field marks PrwMark[]
 ---@field outdated table<integer, integer> file index -> outdated comment count
+---@field threads table<integer, table[]> 1-based buffer line -> review threads shown under it
 ---@field pending_rows table<integer, PrwDraft[]> 1-based buffer line -> pending comments shown below it
 
 local function digits(n)
@@ -80,7 +81,7 @@ function M.index_comments(comments)
   return index, outdated, file_level
 end
 
-local function comment_virt_lines(threads, age)
+local function comment_virt_lines(threads, age, states)
   local out = {}
   for _, thread in ipairs(threads) do
     for i, c in ipairs(thread) do
@@ -90,7 +91,12 @@ local function comment_virt_lines(threads, age)
         who,
         age and (" · " .. age(c.created_at)) or ""
       )
-      out[#out + 1] = { { head, "PrwCommentAuthor" } }
+      local state = i == 1 and states and states[c.id]
+      if state and state.resolved then
+        out[#out + 1] = { { head, "PrwCommentAuthor" }, { " · ✓ resolved", "PrwViewed" } }
+      else
+        out[#out + 1] = { { head, "PrwCommentAuthor" } }
+      end
       for _, l in ipairs(vim.split(c.body or "", "\r?\n")) do
         out[#out + 1] = { { "▍    " .. l, "PrwComment" } }
       end
@@ -125,6 +131,7 @@ end
 
 ---@class PrwRenderOpts
 ---@field comments table[]|nil review comments from the API
+---@field threads table<integer, PrwThreadState>|nil review thread states by first comment id
 ---@field pending PrwDraft[]|nil comments of the pending review
 ---@field head string|nil head commit of the pull request; pending comments written on another one are not drawn,
 --- since their line numbers refer to another version of the files
@@ -157,7 +164,16 @@ function M.render(files, opts)
   local w = digits(max_line)
   local blank_gutter = string.rep(" ", w * 2 + 1) .. " │"
 
-  local r = { lines = {}, rows = {}, file_rows = {}, hunk_rows = {}, marks = {}, outdated = {}, pending_rows = {} }
+  local r = {
+    lines = {},
+    rows = {},
+    file_rows = {},
+    hunk_rows = {},
+    marks = {},
+    outdated = {},
+    threads = {},
+    pending_rows = {},
+  }
   local function add(text, info)
     r.lines[#r.lines + 1] = text
     r.rows[#r.rows + 1] = info
@@ -187,7 +203,8 @@ function M.render(files, opts)
     end
     mark(row, { line_hl_group = "PrwFileHeader", virt_text = stats, virt_text_pos = "eol" })
     if file_threads[f.path] then
-      mark(row, { virt_lines = comment_virt_lines(file_threads[f.path], opts.age) })
+      r.threads[row] = file_threads[f.path]
+      mark(row, { virt_lines = comment_virt_lines(file_threads[f.path], opts.age, opts.threads) })
     end
 
     if f.binary then
@@ -237,7 +254,10 @@ function M.render(files, opts)
           p = vim.list_extend(vim.list_extend({}, p or {}), pending[left_key])
         end
         if t or p then
-          local vl = t and comment_virt_lines(t, opts.age) or {}
+          local vl = t and comment_virt_lines(t, opts.age, opts.threads) or {}
+          if t then
+            r.threads[lrow] = t
+          end
           if p then
             vim.list_extend(vl, pending_virt_lines(p))
             r.pending_rows[lrow] = p

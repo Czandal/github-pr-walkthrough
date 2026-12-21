@@ -6,17 +6,23 @@ fx="$here/fixtures"
 log="${PRW_TEST_LOG:?}"
 stdin=""
 if [ ! -t 0 ]; then stdin="$(cat)"; fi
-# One write per call, so a test polling the log never sees the arguments without their stdin.
+# One write per call, so concurrent calls do not interleave and a test polling the log never sees
+# the arguments without their stdin. Newlines in arguments and stdin become \r.
 entry="gh"
-for a in "$@"; do entry+=$'\t'"$a"; done
+for a in "$@"; do entry+=$'\t'"${a//$'\n'/$'\r'}"; done
 entry+=$'\n'
-if [ -n "$stdin" ]; then entry+="STDIN"$'\t'"$(printf '%s' "$stdin" | tr '\n' '\r')"$'\n'; fi
+if [ -n "$stdin" ]; then entry+="STDIN"$'\t'"${stdin//$'\n'/$'\r'}"$'\n'; fi
 printf '%s' "$entry" >>"$log"
 if [ -n "${PRW_FAKE_GH_FAIL:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_FAIL"* ]]; then
   echo '{"message":"Validation Failed"}'
   echo "gh: Validation Failed (HTTP 422)" >&2
   exit 1
 fi
+# Thread id of a GraphQL mutation (-f id=...), echoed back like GitHub does.
+thread_id=""
+for a in "$@"; do
+  case "$a" in id=*) thread_id="${a#id=}" ;; esac
+done
 case "$*" in
   "search prs --review-requested=@me"*) cat "$fx/search_review.json" ;;
   "search prs --assignee=@me"*) cat "$fx/search_assigned.json" ;;
@@ -25,8 +31,14 @@ case "$*" in
   "pr diff 12 -R octo/app"*) cat "$fx/pr.diff" ;;
   "api --paginate repos/octo/app/pulls/12/comments"*) cat "$fx/comments.ndjson" ;;
   "pr review 12 -R octo/app"*) echo "reviewed" ;;
+  "api --method POST repos/octo/app/pulls/12/comments/"*"/replies"*) echo '{"id":202}' ;;
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
   "api --method POST repos/octo/app/pulls/12/reviews --input -") echo '{"id":301,"state":"COMMENTED"}' ;;
+  "api graphql --paginate -f query="*) cat "$fx/threads.ndjson" ;;
+  "api graphql -f query=mutation"*unresolveReviewThread*)
+    printf '{"data":{"unresolveReviewThread":{"thread":{"id":"%s","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"viewerCanReply":true}}}}\n' "$thread_id" ;;
+  "api graphql -f query=mutation"*resolveReviewThread*)
+    printf '{"data":{"resolveReviewThread":{"thread":{"id":"%s","isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":true,"viewerCanReply":true}}}}\n' "$thread_id" ;;
   "api repos/octo/app/compare/"*) echo "cccccccccccccccccccccccccccccccccccccccc" ;;
   "api -H Accept: application/vnd.github.raw repos/octo/app/contents/"*) printf 'line one\nline two\n' ;;
   *) echo "fake gh: unexpected call: $*" >&2; exit 1 ;;

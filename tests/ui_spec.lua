@@ -209,6 +209,251 @@ describe("pull request view", function()
     close_all_tabs()
   end)
 
+  it("loads the resolved state of review threads and marks resolved ones", function()
+    local v = open_pr()
+    eq(1, #calls("gh\tapi\tgraphql\t--paginate"), "threads query")
+    eq(
+      { id = "PRRT_101", resolved = false, can_resolve = true, can_unresolve = false, can_reply = true },
+      v.threads[101]
+    )
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    eq(2, #v.rendered.threads[row])
+    local resolved_seen = false
+    for _, m in
+      ipairs(vim.api.nvim_buf_get_extmarks(v.diff_buf, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true }))
+    do
+      for _, vl in ipairs(m[4].virt_lines or {}) do
+        if vl[1][1]:find("carol", 1, true) then
+          resolved_seen = vl[2] and vl[2][1]:find("resolved", 1, true) ~= nil
+        end
+      end
+    end
+    truthy(resolved_seen, "resolved thread not marked")
+    close_all_tabs()
+  end)
+
+  it("replies to the thread under the cursor, picking one when the line has several", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local select = vim.ui.select
+    local offered
+    vim.ui.select = function(items, opts, cb)
+      offered = vim.tbl_map(opts.format_item, items)
+      cb(items[1])
+    end
+    reset_log()
+    review.action("reply")
+    vim.ui.select = select
+    eq(2, #offered)
+    truthy(offered[1]:find("^@bob: Why a default of 1%?"), offered[1])
+    truthy(offered[1]:find("2 comments", 1, true), offered[1])
+    truthy(offered[2]:find("resolved", 1, true), offered[2])
+    -- The thread is shown above the editor, latest comment last.
+    local ctx_lines
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local cfg = vim.api.nvim_win_get_config(win)
+      if cfg.relative ~= "" and cfg.focusable == false then
+        ctx_lines = buf_lines(vim.api.nvim_win_get_buf(win))
+      end
+    end
+    truthy(ctx_lines, "no thread context shown")
+    eq("  Matches the old behaviour.", ctx_lines[#ctx_lines])
+    submit_float("Agreed, thanks")
+    wait_for(function()
+      return #calls("gh\tapi\t--paginate") > 0
+    end, "comments reload")
+    local post = calls("gh\tapi\t--method\tPOST")[1]
+    truthy(post, "no POST call")
+    eq("repos/octo/app/pulls/12/comments/101/replies", post.args[5])
+    eq({ body = "Agreed, thanks" }, vim.json.decode(post.stdin))
+    close_all_tabs()
+  end)
+
+  it("reopens the reply editor with the draft when posting fails", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local select = vim.ui.select
+    vim.ui.select = function(items, _, cb)
+      cb(items[1])
+    end
+    vim.env.PRW_FAKE_GH_FAIL = "/replies"
+    review.action("reply")
+    vim.ui.select = select
+    local editor = vim.api.nvim_get_current_buf()
+    submit_float("Keep this reply")
+    wait_for(function()
+      local buf = vim.api.nvim_get_current_buf()
+      return buf ~= editor and vim.api.nvim_win_get_config(0).relative ~= ""
+    end, "reply editor reopened")
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    eq({ "Keep this reply" }, buf_lines(vim.api.nvim_get_current_buf()))
+    local confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.fn.maparg("q", "n", false, true).callback()
+    vim.fn.confirm = confirm
+    close_all_tabs()
+  end)
+
+  it("resolves and unresolves the thread under the cursor", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local select = vim.ui.select
+    vim.ui.select = function(items, _, cb)
+      cb(items[1])
+    end
+    reset_log()
+    review.action("resolve")
+    wait_for(function()
+      return v.threads[101].resolved
+    end, "thread resolved")
+    local call = calls("gh\tapi\tgraphql\t-f")[1]
+    truthy(call.args[5]:find("{ resolveReviewThread(", 1, true), call.args[5])
+    eq("id=PRRT_101", call.args[7])
+    truthy(call.args[5]:find("viewerCanUnresolve", 1, true), "mutation must return the new permissions")
+    -- GitHub only allows unresolving a resolved thread; the permissions follow the new state.
+    eq({ false, true }, { v.threads[101].can_resolve, v.threads[101].can_unresolve })
+    reset_log()
+    review.action("resolve")
+    wait_for(function()
+      return not v.threads[101].resolved
+    end, "thread unresolved")
+    truthy(calls("gh\tapi\tgraphql\t-f")[1].args[5]:find("unresolveReviewThread", 1, true))
+    eq("id=PRRT_101", calls("gh\tapi\tgraphql\t-f")[1].args[7])
+    eq({ true, false }, { v.threads[101].can_resolve, v.threads[101].can_unresolve })
+    -- The second thread is resolved but the viewer may not unresolve it: nothing is sent.
+    vim.ui.select = function(items, _, cb)
+      cb(items[2])
+    end
+    reset_log()
+    review.action("resolve")
+    vim.wait(100)
+    eq(0, #calls("gh\tapi\tgraphql"), "no permission, no call")
+    truthy(v.threads[104].resolved)
+    vim.ui.select = select
+    close_all_tabs()
+  end)
+
+  it("queries review threads of the right pull request", function()
+    open_pr()
+    local args = calls("gh\tapi\tgraphql\t--paginate")[1].args
+    truthy(has(args, "owner=octo"))
+    truthy(has(args, "name=app"))
+    truthy(has(args, "number=12"))
+    local query = table.concat(args, "\n")
+    truthy(query:find("$endCursor: String", 1, true), "pagination cursor missing")
+    truthy(query:find("pageInfo { hasNextPage endCursor }", 1, true), "pageInfo missing")
+    truthy(query:find("fullDatabaseId // empty | tonumber", 1, true), "jq filter missing")
+    close_all_tabs()
+  end)
+
+  it("keeps the thread state and reports the error when resolving fails", function()
+    local v = open_pr()
+    vim.api.nvim_win_set_cursor(0, { find_row(buf_lines(v.diff_buf), "+  return x + step"), 0 })
+    local select, err_fn = vim.ui.select, util.error
+    local errors = {}
+    util.error = function(msg)
+      errors[#errors + 1] = msg
+    end
+    vim.ui.select = function(items, _, cb)
+      cb(items[1])
+    end
+    vim.env.PRW_FAKE_GH_FAIL = "resolveReviewThread"
+    review.action("resolve")
+    wait_for(function()
+      return #errors > 0
+    end, "error reported")
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    vim.ui.select, util.error = select, err_fn
+    truthy(errors[1]:find("Could not resolve the thread on src/app.lua:5", 1, true), errors[1])
+    eq(false, v.threads[101].resolved)
+    close_all_tabs()
+  end)
+
+  it("still shows comments when thread states cannot be loaded, and explains why resolving is off", function()
+    vim.env.PRW_FAKE_GH_FAIL = "api graphql --paginate"
+    local v = open_pr()
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    truthy(v.threads_err, "error not kept")
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    eq(2, #v.rendered.threads[row])
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local select, warn = vim.ui.select, util.warn
+    local warnings = {}
+    util.warn = function(msg)
+      warnings[#warnings + 1] = msg
+    end
+    vim.ui.select = function(items, _, cb)
+      cb(items[1])
+    end
+    reset_log()
+    review.action("resolve")
+    vim.ui.select, util.warn = select, warn
+    eq(0, #calls("gh\tapi\tgraphql"))
+    truthy(warnings[1] and warnings[1]:find("could not be loaded", 1, true), vim.inspect(warnings))
+    close_all_tabs()
+  end)
+
+  it("skips the thread query when comments are hidden", function()
+    prw.setup({ repos = { roots = {} }, ui = { show_comments = false } })
+    local ok, v = pcall(open_pr)
+    prw.setup({ repos = { roots = {} } })
+    truthy(ok, tostring(v))
+    eq(0, #calls("gh\tapi\tgraphql"))
+    eq(0, #calls("gh\tapi\t--paginate"))
+    truthy(#v.files > 0, "diff not loaded")
+    close_all_tabs()
+  end)
+
+  it("wraps long context lines and keeps the last ones when asked", function()
+    local float = require("pr-walkthrough.ui.float")
+    local ctx = { "@bob · 1h" }
+    for i = 1, 20 do
+      ctx[#ctx + 1] = "  line " .. i
+    end
+    ctx[#ctx + 1] = "  " .. string.rep("word ", 60)
+    float.input({ title = "T", context = ctx, context_wrap = true, context_tail = true, on_submit = function() end })
+    local shown
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_win_get_config(win).focusable == false then
+        shown = buf_lines(vim.api.nvim_win_get_buf(win))
+      end
+    end
+    truthy(shown, "no context window")
+    truthy(shown[1]:find("^… %d+ earlier lines"), shown[1])
+    eq(13, #shown)
+    local width = vim.api.nvim_win_get_width(0)
+    for i = 2, #shown do
+      truthy(vim.fn.strdisplaywidth(shown[i]) <= width, "not wrapped: " .. shown[i])
+    end
+    truthy(shown[#shown]:find("^  word"), shown[#shown])
+    vim.cmd.stopinsert()
+    local confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.fn.maparg("q", "n", false, true).callback()
+    vim.fn.confirm = confirm
+    close_all_tabs()
+  end)
+
+  it("does nothing on a line without review threads", function()
+    local v = open_pr()
+    vim.api.nvim_win_set_cursor(0, { find_row(buf_lines(v.diff_buf), "-  return x + 1"), 0 })
+    local wins = #vim.api.nvim_tabpage_list_wins(0)
+    reset_log()
+    review.action("reply")
+    review.action("resolve")
+    vim.wait(100)
+    eq(wins, #vim.api.nvim_tabpage_list_wins(0), "no editor opened")
+    eq(0, #calls("gh"), "no call made")
+    close_all_tabs()
+  end)
+
   it("comments on a visual selection made with keys, and keeps v for visual mode", function()
     single_mode()
     local v = open_pr()
