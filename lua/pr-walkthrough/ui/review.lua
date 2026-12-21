@@ -29,6 +29,8 @@ local NS_FILES = vim.api.nvim_create_namespace("pr-walkthrough-files")
 ---@field resolving table<integer, boolean>|nil first comment ids of threads being resolved or unresolved
 ---@field rendered PrwRendered|nil
 ---@field viewed table<string, boolean>
+---@field viewed_sync table<string, PrwViewedSync> toggles GitHub's answer may not reflect yet
+---@field sync_errors table<"load"|"save", string> last viewed-sync errors shown, so a repeat stays quiet
 ---@field file_rows table<integer, integer> files panel line -> file index
 ---@field merge_base string|nil
 ---@field loading boolean
@@ -36,6 +38,11 @@ local NS_FILES = vim.api.nvim_create_namespace("pr-walkthrough-files")
 ---@field rendered_files PrwFile[]|nil files the current rendering was built from
 ---@field drafts PrwDraft[]|nil comments of the pending review, not yet sent to GitHub
 ---@field drafts_key string|nil pull request the drafts were loaded for
+
+---@class PrwViewedSync
+---@field want boolean state wanted on GitHub
+---@field busy boolean a call is running
+---@field saved_gen integer|nil load_gen when the call for `want` succeeded; loads started later include it
 
 ---@type table<integer, PrwView> keyed by diff and files buffer
 local views = {}
@@ -384,6 +391,52 @@ function actions.prev_hunk(v)
   end
 end
 
+local SYNC_FAILED = {
+  load = "Could not load viewed files from GitHub",
+  save = "Could not save viewed files on GitHub (kept in this session)",
+}
+
+--- Report a failed viewed sync once; the same error again (offline, missing scope) stays quiet.
+---@param v PrwView
+---@param kind "load"|"save"
+---@param err string
+local function sync_failed(v, kind, err)
+  if views[v.diff_buf] ~= v or v.sync_errors[kind] == err then
+    return -- closed, or already shown
+  end
+  v.sync_errors[kind] = err
+  util.warn(SYNC_FAILED[kind] .. ": " .. err)
+end
+
+--- Save the viewed state of a file on GitHub. One call per file at a time: a toggle made while a call
+--- runs is sent when it ends, so GitHub ends up with the last state. The entry stays in viewed_sync,
+--- so the local state wins over a load's answer, until a load that started after the save succeeded
+--- (see load). After a failure it stays until the file is toggled again.
+---@param v PrwView
+---@param path string
+local function sync_viewed(v, path)
+  local s = v.viewed_sync[path]
+  if not s or s.busy then
+    return
+  end
+  local want = s.want
+  s.busy = true
+  gh.set_viewed(v.data and v.data.id, path, want, function(err)
+    s.busy = false
+    if v.viewed_sync[path] ~= s then
+      return
+    end
+    if s.want ~= want then
+      return sync_viewed(v, path)
+    end
+    if err then
+      return sync_failed(v, "save", err)
+    end
+    v.sync_errors.save = nil
+    s.saved_gen = v.load_gen or 0
+  end)
+end
+
 function actions.toggle_viewed(v)
   local fi = file_under_cursor(v)
   if not fi then
@@ -391,6 +444,10 @@ function actions.toggle_viewed(v)
   end
   local path = v.files[fi].path
   v.viewed[path] = not v.viewed[path] or nil
+  local s = v.viewed_sync[path] or { busy = false }
+  s.want, s.saved_gen = v.viewed[path] == true, nil
+  v.viewed_sync[path] = s
+  sync_viewed(v, path)
   draw_files(v)
   draw_diff(v, not v.viewed[path] and path or nil)
   if v.viewed[path] and vim.api.nvim_get_current_buf() == v.diff_buf then
@@ -970,9 +1027,11 @@ function load(v)
     end
     local repo = gh.repo_from_url(data.url) or v.repo
     local files, raw, comments = {}, "", v.comments
+    local remote_viewed
     local threads, threads_err = v.threads, v.threads_err
     local show_comments = config.options.ui.show_comments
-    local pending = show_comments and 3 or 1
+    -- diff and viewed state, plus review comments and threads when they are shown
+    local pending = show_comments and 4 or 2
     local function finish()
       pending = pending - 1
       if pending > 0 or gen ~= v.load_gen then
@@ -984,6 +1043,18 @@ function load(v)
       end
       v.loading = false
       v.data, v.files, v.raw_diff, v.comments = data, files, raw, comments
+      if remote_viewed then
+        -- GitHub's state, except files toggled here that this answer may predate: not saved yet, or
+        -- saved after this load started.
+        for path, s in pairs(v.viewed_sync) do
+          if s.saved_gen and s.saved_gen < gen then
+            v.viewed_sync[path] = nil
+          else
+            remote_viewed[path] = s.want or nil
+          end
+        end
+        v.viewed = remote_viewed
+      end
       v.threads, v.threads_err = threads, threads_err
       local drafts_key = data.url or ("%s#%d"):format(repo, v.number)
       local first_load = v.drafts_key ~= drafts_key
@@ -1029,6 +1100,17 @@ function load(v)
         util.error("Could not load the diff: " .. derr)
       else
         files, raw = f or {}, r or ""
+      end
+      finish()
+    end)
+    gh.viewed_files(data.id, function(verr, viewed)
+      if gen ~= v.load_gen then
+        return
+      elseif verr then
+        sync_failed(v, "load", verr)
+      else
+        v.sync_errors.load = nil
+        remote_viewed = viewed
       end
       finish()
     end)
@@ -1390,7 +1472,7 @@ local function show_help()
     { "prev_file", "Previous file" },
     { "next_hunk", "Next hunk" },
     { "prev_hunk", "Previous hunk" },
-    { "toggle_viewed", "Mark the file as viewed (folds it)" },
+    { "toggle_viewed", "Mark the file as viewed here and on GitHub (folds it)" },
     { "open_local", "Open the file at this line in the local clone" },
     { "side_by_side", "Side-by-side diff of the file" },
     {
@@ -1525,6 +1607,8 @@ function M.open(repo, number)
     files = {},
     comments = {},
     viewed = {},
+    viewed_sync = {},
+    sync_errors = {},
     file_rows = {},
     loading = true,
   }
