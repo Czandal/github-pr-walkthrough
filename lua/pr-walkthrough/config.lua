@@ -64,6 +64,12 @@ M.defaults = {
     -- Highlight code in the diff with Tree-sitter when a parser for the file type is installed.
     syntax = true,
   },
+  review = {
+    -- "pending": comments are kept as drafts (shown as pending in the diff) and sent together with the
+    -- review you submit with R, so the author gets one notification, like "Start a review" on GitHub.
+    -- "single": every comment is posted right away on its own, like "Add single comment".
+    comment_mode = "pending",
+  },
   ai = {
     -- "claude" is the only provider for now.
     provider = "claude",
@@ -161,6 +167,14 @@ local function validate(opts)
   check("repos.map", opts.repos.map, "table")
   check("repos.roots", opts.repos.roots, "table")
   check("repos.depth", opts.repos.depth, "number")
+  if opts.review.comment_mode ~= "pending" and opts.review.comment_mode ~= "single" then
+    error(
+      ("pr-walkthrough: review.comment_mode must be 'pending' or 'single', got %q"):format(
+        tostring(opts.review.comment_mode)
+      ),
+      0
+    )
+  end
   check("ai.cmd", opts.ai.cmd, "string")
   if opts.ai.model ~= false then
     check("ai.model", opts.ai.model, "string")

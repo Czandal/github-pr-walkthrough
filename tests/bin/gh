@@ -30,6 +30,7 @@ case "$*" in
   "api graphql --paginate -f query="*"-f id=PR_node1 --jq .data.node.files.nodes[]") cat "$fx/viewed.ndjson" ;;
   "api graphql -f query="*"unmarkFileAsViewed"*"-f id=PR_node1 -f path="*) echo '{"data":{"unmarkFileAsViewed":{"clientMutationId":null}}}' ;;
   "api graphql -f query="*"markFileAsViewed"*"-f id=PR_node1 -f path="*) echo '{"data":{"markFileAsViewed":{"clientMutationId":null}}}' ;;
+  "api --method POST repos/octo/app/pulls/12/reviews --input -") echo '{"id":301,"state":"COMMENTED"}' ;;
   "api repos/octo/app/compare/"*) echo "cccccccccccccccccccccccccccccccccccccccc" ;;
   "api -H Accept: application/vnd.github.raw repos/octo/app/contents/"*) printf 'line one\nline two\n' ;;
   *) echo "fake gh: unexpected call: $*" >&2; exit 1 ;;
