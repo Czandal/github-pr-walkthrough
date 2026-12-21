@@ -140,14 +140,12 @@ function M.render(files, opts)
   local threads, outdated_by_path, file_threads = M.index_comments(opts.comments)
   local pending, pending_by_path = {}, {}
   for _, d in ipairs(opts.pending or {}) do
-    if opts.head and d.commit_id ~= opts.head then
-      goto continue
+    if not opts.head or d.commit_id == opts.head then
+      local key = table.concat({ d.path, d.side, tostring(d.line) }, "\0")
+      pending[key] = pending[key] or {}
+      table.insert(pending[key], d)
+      pending_by_path[d.path] = (pending_by_path[d.path] or 0) + 1
     end
-    local key = table.concat({ d.path, d.side, tostring(d.line) }, "\0")
-    pending[key] = pending[key] or {}
-    table.insert(pending[key], d)
-    pending_by_path[d.path] = (pending_by_path[d.path] or 0) + 1
-    ::continue::
   end
 
   local max_line = 1
