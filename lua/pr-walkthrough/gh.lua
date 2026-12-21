@@ -245,9 +245,14 @@ function M.review_comments(repo, number, cb)
 end
 
 M.REVIEW_EVENTS = {
-  approve = { flag = "--approve", label = "Approve", body_required = false },
-  comment = { flag = "--comment", label = "Comment", body_required = true },
-  request_changes = { flag = "--request-changes", label = "Request changes", body_required = true },
+  approve = { flag = "--approve", api = "APPROVE", label = "Approve", body_required = false },
+  comment = { flag = "--comment", api = "COMMENT", label = "Comment", body_required = true },
+  request_changes = {
+    flag = "--request-changes",
+    api = "REQUEST_CHANGES",
+    label = "Request changes",
+    body_required = true,
+  },
 }
 
 --- Submit a review.
@@ -293,29 +298,95 @@ function M.add_comment(repo, number, commit_id, target, body, cb)
   if vim.trim(body) == "" then
     return cb("comment is empty", nil)
   end
-  local payload = {
-    body = body,
-    commit_id = commit_id,
-    path = target.path,
-    line = target.line,
-    side = target.side,
-  }
+  local payload = M.comment_fields(target, body)
+  payload.commit_id = commit_id
+  M.post_json(("repos/%s/pulls/%d/comments"):format(repo, number), payload, cb)
+end
+
+--- Fields of an inline comment as the pull request comment and review APIs take them.
+---@param target PrwCommentTarget
+---@param body string
+---@return table
+function M.comment_fields(target, body)
+  local fields = { body = body, path = target.path, line = target.line, side = target.side }
   if target.start_line and (target.start_line ~= target.line or target.start_side ~= target.side) then
-    payload.start_line = target.start_line
-    payload.start_side = target.start_side
+    fields.start_line = target.start_line
+    fields.start_side = target.start_side
   end
-  M.run(
-    { "api", "--method", "POST", ("repos/%s/pulls/%d/comments"):format(repo, number), "--input", "-" },
-    { stdin = vim.json.encode(payload) },
-    function(res)
-      if res.code ~= 0 then
-        local data = util.json_decode(res.stdout)
-        local msg = type(data) == "table" and data.message or util.first_error_line(res.stderr)
-        return cb(msg, nil)
-      end
-      cb(nil, util.json_decode(res.stdout))
+  return fields
+end
+
+--- Readable reason of a failed API call: GitHub's message plus the details of a 422 ("errors").
+---@param res PrwSystemResult
+---@return string
+function M.api_error(res)
+  local data = util.json_decode(res.stdout)
+  if type(data) ~= "table" or type(data.message) ~= "string" then
+    return util.first_error_line(res.stderr) or "request failed"
+  end
+  local details = {}
+  for _, e in ipairs(type(data.errors) == "table" and data.errors or {}) do
+    local text = type(e) == "string" and e
+      or type(e) == "table" and (e.message or (e.code and table.concat({ e.field or "", tostring(e.code) }, " ")))
+    if type(text) == "string" and text ~= "" and #details < 5 then
+      details[#details + 1] = text
     end
-  )
+  end
+  if #details == 0 then
+    return data.message
+  end
+  return ("%s: %s"):format(data.message, table.concat(details, "; "))
+end
+
+--- POST a JSON payload to an API endpoint and decode the answer.
+---@param endpoint string
+---@param payload table
+---@param cb fun(err: string|nil, data: table|nil)
+function M.post_json(endpoint, payload, cb)
+  M.run({ "api", "--method", "POST", endpoint, "--input", "-" }, { stdin = vim.json.encode(payload) }, function(res)
+    if res.code ~= 0 then
+      return cb(M.api_error(res), nil)
+    end
+    cb(nil, util.json_decode(res.stdout))
+  end)
+end
+
+---@class PrwReviewComment: PrwCommentTarget
+---@field body string
+
+--- Submit a review together with inline comments, in one request (one notification for the author).
+---@param repo string
+---@param number integer
+---@param commit_id string commit the comments' line numbers refer to
+---@param event "approve"|"comment"|"request_changes"
+---@param body string
+---@param comments PrwReviewComment[]
+---@param cb fun(err: string|nil, review: table|nil)
+function M.submit_review(repo, number, commit_id, event, body, comments, cb)
+  local ev = M.REVIEW_EVENTS[event]
+  if not ev then
+    return cb("unknown review event " .. tostring(event), nil)
+  end
+  body = vim.trim(body or "")
+  -- Inline comments are enough content for a "Comment" review; requesting changes always needs a message.
+  if body == "" and (event == "request_changes" or (event == "comment" and #comments == 0)) then
+    return cb(ev.label .. " needs a message", nil)
+  end
+  local list = {}
+  for _, c in ipairs(comments) do
+    if vim.trim(c.body or "") == "" then
+      return cb("a pending comment is empty", nil)
+    end
+    list[#list + 1] = M.comment_fields(c, c.body)
+  end
+  local payload = { commit_id = commit_id, event = ev.api }
+  if body ~= "" then
+    payload.body = body
+  end
+  if #list > 0 then
+    payload.comments = list
+  end
+  M.post_json(("repos/%s/pulls/%d/reviews"):format(repo, number), payload, cb)
 end
 
 --- Merge base of the pull request, which GitHub diffs the head against.

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        nvim: [v0.10.4, v0.11.5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Neovim ${{ matrix.nvim }}
+        run: |
+          asset=nvim-linux-x86_64
+          curl -fsSL "https://github.com/neovim/neovim/releases/download/${{ matrix.nvim }}/${asset}.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${asset}/bin" >> "$GITHUB_PATH"
+      - run: nvim --version
+      - run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install luacheck
+        run: sudo apt-get update && sudo apt-get install -y lua-check
+      - name: Install stylua
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/stylua.zip" \
+            https://github.com/JohnnyMorganz/StyLua/releases/download/v2.0.2/stylua-linux-x86_64.zip
+          unzip -q "$RUNNER_TEMP/stylua.zip" -d "$RUNNER_TEMP/stylua"
+          echo "$RUNNER_TEMP/stylua" >> "$GITHUB_PATH"
+      - run: make lint

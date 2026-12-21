@@ -6,7 +6,9 @@ Review GitHub pull requests in Neovim with an AI assistant at hand.
   repositories.
 - **A diff that reads like GitHub's "Files changed" tab**: every file in one buffer, line numbers for both sides,
   syntax highlighting, review comments shown under the lines they belong to, files you can fold and mark as viewed.
-- **Review without leaving the editor**: comment on a line or a range, then approve, comment or request changes.
+- **Review without leaving the editor**: comment on a line or a range, then approve, comment or request changes. Like
+  "Start a review" on GitHub, your comments stay pending until you submit the review, so the author gets one
+  notification.
 - **An assistant that knows the pull request**: ask Claude Code about any piece of the diff, or use the built-in
   skills (explain, look for bugs, explain every file). Every pull request has one conversation; the diff is sent once
   and follow-up questions reuse it. Flush it to start over.
@@ -51,8 +53,8 @@ Any other plugin manager works the same way: put the repository on the runtime p
 | `:PRWalkthrough files` | Ask for a short explanation of every changed file |
 | `:[range]PRWalkthrough skill [name]` | Run any skill, or pick one |
 | `:PRWalkthrough chat` / `flush` | Toggle the AI chat / forget the conversation |
-| `:[range]PRWalkthrough comment` | Comment on a line or range of the diff |
-| `:PRWalkthrough review` | Approve, comment or request changes |
+| `:[range]PRWalkthrough comment` | Comment on a line or range of the diff (pending until the review is submitted) |
+| `:PRWalkthrough review` | Approve, comment or request changes, with the pending comments |
 | `:PRWalkthrough checkout` | Check the pull request out in its local clone (asks first) |
 | `:PRWalkthrough refresh` | Reload the current pull request or the list |
 
@@ -74,8 +76,8 @@ window shows the diff.
 | `x` | Mark the file as viewed (folds it and moves on) |
 | `gf` | Open the file at this line in the local clone (or fetch it from GitHub) |
 | `gd` | Side-by-side diff of the file against the merge base |
-| `c` | Comment on the line, or on the visual selection |
-| `R` | Submit a review: approve, comment or request changes |
+| `c` | Comment on the line, or on the visual selection (on a line with a pending comment: edit or delete it) |
+| `R` | Submit a review with the pending comments (approve, comment or request changes), list or discard them |
 | `o` | Description and conversation |
 | `gx` | Open in the browser |
 | `r` | Reload |
@@ -92,6 +94,27 @@ window shows the diff.
 The AI keys work in visual mode on a selection too. A question asked while an answer is still streaming is queued
 and sent when that answer is done. In the chat window: `i` asks a follow-up, `<C-c>` cancels the
 answer, `X` flushes the session, `q` closes the chat.
+
+### Pending review
+
+By default a comment is not posted when you write it. It is kept as a draft, shown under its line as
+`✎ pending comment`, counted in the files panel and in the file header, and saved on disk so it survives closing the
+pull request or Neovim. `R` sends every pending comment together with your verdict and optional message in one
+review (`POST /repos/{owner}/{repo}/pulls/{number}/reviews`), so the author is notified once. A "Comment" review needs
+no message when it carries pending comments; "Request changes" always does. If GitHub refuses the review, the pending
+comments are kept and the editor opens again with your message. `c` on a line that has a pending comment lets you
+edit it, delete it or add another one. `R` also lists every pending comment (`Pending comments…`, including those
+whose line is no longer in the diff) to edit or delete, and offers to discard them all.
+
+A pending comment remembers the commit and the text of the line(s) it was written on. When the pull request gets new
+commits and those lines read the same at the same place, it moves to the new head. Otherwise it stays on its commit:
+it is no longer drawn in the diff (which shows other code at that line now), the files panel counts it as on an older
+commit, and `Pending comments…` still lists it. One review refers to one commit, so when the pending comments are on
+different commits, `R` offers to send those on the current commit and keep the others pending; they can be sent in a
+later review (against the commit they were written on) or deleted.
+
+To post every comment right away on its own instead, as "Add single comment" does on GitHub, set
+`review = { comment_mode = "single" }`.
 
 Messages (comments, reviews, questions) are written in a floating editor: `<C-s>` (or `<CR>` in normal mode) submits,
 `q` or `<Esc>` in normal mode cancels (it asks first when the draft is not empty). If posting fails, the editor
@@ -151,6 +174,9 @@ require("pr-walkthrough").setup({
     show_comments = true,
     syntax = true, -- tree-sitter highlighting inside the diff
   },
+  review = {
+    comment_mode = "pending", -- "single" posts every comment right away on its own
+  },
   ai = {
     provider = "claude",
     cmd = "claude",
@@ -200,7 +226,7 @@ To change the persona, set `ai.system_prompt`. To use your own Claude Code agent
 ### Highlights
 
 All groups link to standard ones and can be overridden: `PrwAdd`, `PrwDelete`, `PrwHunk`, `PrwFileHeader`,
-`PrwLineNr`, `PrwComment`, `PrwCommentAuthor`, `PrwViewed`, `PrwTitle`, `PrwSection`, `PrwRepo`, `PrwMeta`, `PrwInfo`.
+`PrwLineNr`, `PrwComment`, `PrwCommentAuthor`, `PrwPending`, `PrwPendingBody`, `PrwViewed`, `PrwTitle`, `PrwSection`, `PrwRepo`, `PrwMeta`, `PrwInfo`.
 
 ## Development
 
@@ -211,7 +237,10 @@ make lint   # luacheck and stylua --check
 
 ## Trade-offs
 
-- Inline comments are posted one by one (each one notifies the author), not batched into a pending review.
-  Replying to and resolving threads is done on GitHub.
+- Pending comments are kept in Neovim, not as a pending review on GitHub, so they do not show up in the browser
+  until the review is submitted, and a pending review started in the browser is not shown here. GitHub allows one
+  pending review per person, so while one started in the browser exists it refuses the review sent from here: submit
+  or discard that one first (the comments here stay pending).
+- Replying to and resolving threads is done on GitHub.
 - "Viewed" marks are kept for the Neovim session only and are not synced to GitHub.
 - Syntax highlighting parses each hunk as a fragment, so constructs cut by a hunk boundary can be coloured imperfectly.
