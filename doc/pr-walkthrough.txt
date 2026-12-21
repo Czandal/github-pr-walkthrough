@@ -48,8 +48,11 @@ Run |:checkhealth| `pr-walkthrough` to check them.
 :PRWalkthrough chat         Toggle the chat window.
 :PRWalkthrough flush        Forget the conversation of the pull request.
 :[range]PRWalkthrough comment
-                            Comment on a line or range of the diff.
-:PRWalkthrough review       Approve, comment or request changes.
+                            Comment on a line or range of the diff. The
+                            comment stays pending until you submit a review
+                            (see |pr-walkthrough-pending|).
+:PRWalkthrough review       Approve, comment or request changes, sending the
+                            pending comments with the review.
 :PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
                             asking.
 :PRWalkthrough refresh      Reload the pull request, or the list.
@@ -73,8 +76,10 @@ Pull request view (files panel and diff) ~
   gf          open the file at this line in the local clone, or fetch it
               from GitHub when there is no clone
   gd          side-by-side diff against the merge base
-  c           comment on the line or visual selection
-  R           submit a review
+  c           comment on the line or visual selection; on a line with a
+              pending comment: edit or delete it, or add another
+  R           submit a review with the pending comments, list them to
+              edit or delete one, or discard them all
   o           description and conversation
   gx          open in the browser
   r           reload
@@ -100,6 +105,29 @@ Message editor ~
               When posting fails the editor opens again with the text.
 
 Every key can be changed or disabled (`false`) in `keymaps`.
+
+Pending review ~
+                                                      *pr-walkthrough-pending*
+With `review.comment_mode = "pending"` (the default) a comment is kept as a
+draft instead of being posted. It shows under its line as "pending comment",
+is counted in the files panel and the file header, and is saved on disk, so
+it survives closing the pull request or Neovim. `R` sends all pending
+comments with the verdict and optional message in one review, so the author
+gets one notification. A "Comment" review needs no message when it carries
+pending comments; "Request changes" always needs one. When GitHub refuses
+the review, the comments stay pending and the editor opens again.
+
+A pending comment remembers the commit and the text of the line(s) it was
+written on. After new commits it moves to the new head when those lines read
+the same at the same place; otherwise it stays on its commit, is no longer
+drawn in the diff and is counted as "on an older commit". One review refers
+to one commit: when the pending comments are on different commits, `R` offers
+to send those on the current commit and keep the others pending for a later
+review. "Pending comments..." in the `R` menu lists every pending comment,
+also those not drawn in the diff, to edit or delete it.
+
+Set `review.comment_mode = "single"` to post every comment right away on its
+own instead.
 
 ==============================================================================
 5. Assistant                                                *pr-walkthrough-ai*
@@ -142,12 +170,15 @@ the README for the full list of defaults. The main ones:
   ai.skills       `{ name = { desc, scope = "selection"|"pr", prompt } }`;
                   set a built-in one to `false` to remove it
   ui.syntax       tree-sitter highlighting inside the diff
+  review.comment_mode  "pending" (default) keeps comments until the review
+                  is submitted; "single" posts each one right away
 
 ==============================================================================
 7. Highlights                                       *pr-walkthrough-highlights*
 
 PrwAdd, PrwDelete, PrwAddText, PrwDeleteText, PrwHunk, PrwFileHeader,
-PrwLineNr, PrwInfo, PrwComment, PrwCommentAuthor, PrwViewed, PrwTitle,
+PrwLineNr, PrwInfo, PrwComment, PrwCommentAuthor, PrwPending,
+PrwPendingBody, PrwViewed, PrwTitle,
 PrwSection, PrwRepo, PrwNumber, PrwMeta, PrwDraft, PrwError, PrwStatusA,
 PrwStatusD, PrwStatusM, PrwStatusR. All are defined with `default = true`.
 
