@@ -5,7 +5,8 @@ Review GitHub pull requests in Neovim with an AI assistant at hand.
 - **One list of what needs you**: open pull requests you created, are assigned to or are asked to review, across all
   repositories.
 - **A diff that reads like GitHub's "Files changed" tab**: every file in one buffer, line numbers for both sides,
-  syntax highlighting, review comments shown under the lines they belong to, files you can fold and mark as viewed.
+  syntax highlighting, review comments shown under the lines they belong to, files you can fold and mark as viewed
+  (synced with GitHub's "Viewed" checkboxes).
 - **Review without leaving the editor**: comment on a line or a range, then approve, comment or request changes.
 - **An assistant that knows the pull request**: ask Claude Code about any piece of the diff, or use the built-in
   skills (explain, look for bugs, explain every file). Every pull request has one conversation; the diff is sent once
@@ -71,7 +72,7 @@ window shows the diff.
 | `]f` / `[f` | Next / previous file |
 | `]c` / `[c` | Next / previous hunk |
 | `za` | Fold or unfold the file under the cursor |
-| `x` | Mark the file as viewed (folds it and moves on) |
+| `x` | Mark the file as viewed, or not viewed, here and on GitHub (folds it and moves on) |
 | `gf` | Open the file at this line in the local clone (or fetch it from GitHub) |
 | `gd` | Side-by-side diff of the file against the merge base |
 | `c` | Comment on the line, or on the visual selection |
@@ -92,6 +93,11 @@ window shows the diff.
 The AI keys work in visual mode on a selection too. A question asked while an answer is still streaming is queued
 and sent when that answer is done. In the chat window: `i` asks a follow-up, `<C-c>` cancels the
 answer, `X` flushes the session, `q` closes the chat.
+
+Viewed files are the same as on GitHub: the files you marked as viewed there are folded and checked when the pull
+request loads, and `x` saves the change on GitHub too. A file that changed since you viewed it is shown as not viewed,
+as on GitHub. If GitHub cannot be reached, `x` still works for this session and a warning says so; a reload keeps
+those files as you left them.
 
 Messages (comments, reviews, questions) are written in a floating editor: `<C-s>` (or `<CR>` in normal mode) submits,
 `q` or `<Esc>` in normal mode cancels (it asks first when the draft is not empty). If posting fails, the editor

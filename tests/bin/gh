@@ -8,10 +8,11 @@ stdin=""
 if [ ! -t 0 ]; then stdin="$(cat)"; fi
 {
   printf 'gh'
-  for a in "$@"; do printf '\t%s' "$a"; done
+  for a in "$@"; do printf '\t%s' "${a//$'\n'/ }"; done
   printf '\n'
   if [ -n "$stdin" ]; then printf 'STDIN\t%s\n' "$(printf '%s' "$stdin" | tr '\n' '\r')"; fi
 } >>"$log"
+if [ -n "${PRW_FAKE_GH_SLOW:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_SLOW"* ]]; then sleep 2; fi
 if [ -n "${PRW_FAKE_GH_FAIL:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_FAIL"* ]]; then
   echo '{"message":"Validation Failed"}'
   echo "gh: Validation Failed (HTTP 422)" >&2
@@ -26,6 +27,9 @@ case "$*" in
   "api --paginate repos/octo/app/pulls/12/comments"*) cat "$fx/comments.ndjson" ;;
   "pr review 12 -R octo/app"*) echo "reviewed" ;;
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
+  "api graphql --paginate -f query="*"-f id=PR_node1 --jq .data.node.files.nodes[]") cat "$fx/viewed.ndjson" ;;
+  "api graphql -f query="*"unmarkFileAsViewed"*"-f id=PR_node1 -f path="*) echo '{"data":{"unmarkFileAsViewed":{"clientMutationId":null}}}' ;;
+  "api graphql -f query="*"markFileAsViewed"*"-f id=PR_node1 -f path="*) echo '{"data":{"markFileAsViewed":{"clientMutationId":null}}}' ;;
   "api repos/octo/app/compare/"*) echo "cccccccccccccccccccccccccccccccccccccccc" ;;
   "api -H Accept: application/vnd.github.raw repos/octo/app/contents/"*) printf 'line one\nline two\n' ;;
   *) echo "fake gh: unexpected call: $*" >&2; exit 1 ;;

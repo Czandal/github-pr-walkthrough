@@ -69,7 +69,8 @@ Pull request view (files panel and diff) ~
   ]f  [f      next / previous file
   ]c  [c      next / previous hunk
   za          fold or unfold a file
-  x           mark the file as viewed (folds it, moves to the next file)
+  x           mark the file as viewed, or not viewed, here and on GitHub
+              (folds it, moves to the next file)
   gf          open the file at this line in the local clone, or fetch it
               from GitHub when there is no clone
   gd          side-by-side diff against the merge base

@@ -318,6 +318,87 @@ function M.add_comment(repo, number, commit_id, target, body, cb)
   )
 end
 
+local VIEWED_QUERY = [[
+query($id: ID!, $endCursor: String) {
+  node(id: $id) {
+    ... on PullRequest {
+      files(first: 100, after: $endCursor) {
+        nodes { path viewerViewedState }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}]]
+
+local VIEWED_MUTATION = [[
+mutation($id: ID!, $path: String!) {
+  %s(input: {pullRequestId: $id, path: $path}) { clientMutationId }
+}]]
+
+--- Files the authenticated user marked as viewed on GitHub. A file that changed since it was
+--- marked (DISMISSED) is not viewed, as on GitHub.
+---@param pr_id string node id of the pull request (the `id` field of gh pr view)
+---@param cb fun(err: string|nil, viewed: table<string, boolean>|nil)
+function M.viewed_files(pr_id, cb)
+  if type(pr_id) ~= "string" or pr_id == "" then
+    return cb("pull request id is missing", nil)
+  end
+  M.run(
+    {
+      "api",
+      "graphql",
+      "--paginate",
+      "-f",
+      "query=" .. VIEWED_QUERY,
+      "-f",
+      "id=" .. pr_id,
+      "--jq",
+      ".data.node.files.nodes[]",
+    },
+    nil,
+    function(res)
+      if res.code ~= 0 then
+        return cb(util.first_error_line(res.stderr ~= "" and res.stderr or res.stdout), nil)
+      end
+      local viewed = {}
+      for line in res.stdout:gmatch("[^\n]+") do
+        local node = util.json_decode(line)
+        if type(node) == "table" and type(node.path) == "string" and node.viewerViewedState == "VIEWED" then
+          viewed[node.path] = true
+        end
+      end
+      cb(nil, viewed)
+    end
+  )
+end
+
+--- Mark a file of a pull request as viewed, or not viewed, for the authenticated user.
+---@param pr_id string node id of the pull request
+---@param path string
+---@param viewed boolean
+---@param cb fun(err: string|nil)
+function M.set_viewed(pr_id, path, viewed, cb)
+  if type(pr_id) ~= "string" or pr_id == "" then
+    return cb("pull request id is missing")
+  end
+  M.run(
+    {
+      "api",
+      "graphql",
+      "-f",
+      "query=" .. VIEWED_MUTATION:format(viewed and "markFileAsViewed" or "unmarkFileAsViewed"),
+      "-f",
+      "id=" .. pr_id,
+      "-f",
+      "path=" .. path,
+    },
+    nil,
+    function(res)
+      cb(res.code ~= 0 and util.first_error_line(res.stderr ~= "" and res.stderr or res.stdout) or nil)
+    end
+  )
+end
+
 --- Merge base of the pull request, which GitHub diffs the head against.
 ---@param repo string
 ---@param base string

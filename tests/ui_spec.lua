@@ -227,6 +227,187 @@ describe("pull request view", function()
     close_all_tabs()
   end)
 
+  describe("viewed files on GitHub", function()
+    local function mutations()
+      local out = {}
+      for _, c in ipairs(calls("gh\tapi\tgraphql\t-f")) do
+        local query = c.args[5]
+        local path
+        for _, a in ipairs(c.args) do
+          path = path or a:match("^path=(.*)$")
+        end
+        out[#out + 1] = {
+          query:find("unmarkFileAsViewed(", 1, true) and "unmark" or "mark",
+          path,
+          has(c.args, "id=PR_node1"),
+        }
+      end
+      return out
+    end
+
+    --- Every toggle is saved on GitHub and no call is running.
+    local function settled(v)
+      for _, sync in pairs(v.viewed_sync) do
+        if sync.busy or not sync.saved_gen then
+          return false
+        end
+      end
+      return true
+    end
+
+    --- Put the cursor of the files panel on a file and return the panel window.
+    local function on_file_row(v, index)
+      local win = vim.fn.bufwinid(v.files_buf)
+      vim.api.nvim_set_current_win(win)
+      for row, i in pairs(v.file_rows) do
+        if i == index then
+          vim.api.nvim_win_set_cursor(win, { row, 0 })
+        end
+      end
+      return win
+    end
+
+    local function capture_notify()
+      local notify, messages = vim.notify, {}
+      vim.notify = function(msg, level)
+        messages[#messages + 1] = { msg = msg, level = level }
+      end
+      return messages, function()
+        vim.notify = notify
+      end
+    end
+
+    it("loads the viewed state with the pull request", function()
+      local v = open_pr()
+      -- DISMISSED (changed since it was viewed) counts as not viewed, as on GitHub.
+      eq({ ["img/logo.png"] = true }, v.viewed)
+      local q = calls("gh\tapi\tgraphql\t--paginate")
+      eq(1, #q)
+      truthy(has(q[1].args, "id=PR_node1"))
+      truthy(has(q[1].args, ".data.node.files.nodes[]"))
+      vim.api.nvim_set_current_win(vim.fn.bufwinid(v.diff_buf))
+      eq(v.rendered.file_rows[5], vim.fn.foldclosed(v.rendered.file_rows[5]), "viewed file not folded")
+      eq(-1, vim.fn.foldclosed(v.rendered.file_rows[3]))
+      local panel = buf_lines(v.files_buf)
+      for row, i in pairs(v.file_rows) do
+        eq(i == 5, panel[row]:find("^✓") ~= nil, "mark of file " .. i)
+      end
+      close_all_tabs()
+    end)
+
+    it("saves every toggle, in order, and the last state wins", function()
+      local v = open_pr()
+      on_file_row(v, 1)
+      reset_log()
+      review.action("toggle_viewed")
+      truthy(v.viewed["src/app.lua"], "state is local right away")
+      review.action("toggle_viewed") -- sent once the first call ends
+      wait_for(function()
+        return settled(v)
+      end, "sync done")
+      eq({ { "mark", "src/app.lua", true }, { "unmark", "src/app.lua", true } }, mutations())
+      eq(nil, v.viewed["src/app.lua"])
+      -- Toggles made while a call runs collapse into the latest state.
+      reset_log()
+      review.action("toggle_viewed")
+      review.action("toggle_viewed")
+      review.action("toggle_viewed")
+      wait_for(function()
+        return settled(v)
+      end, "sync done")
+      eq({ { "mark", "src/app.lua", true } }, mutations())
+      truthy(v.viewed["src/app.lua"])
+      close_all_tabs()
+    end)
+
+    it("keeps a toggle saved while a reload runs over the reload's older answer", function()
+      local v = open_pr()
+      vim.env.PRW_FAKE_GH_SLOW = "pr diff"
+      review.action("refresh")
+      wait_for(function()
+        return #calls("gh\tapi\tgraphql\t--paginate") == 2
+      end, "viewed state of the reload")
+      vim.wait(100)
+      on_file_row(v, 1)
+      review.action("toggle_viewed")
+      wait_for(function()
+        return settled(v)
+      end, "save")
+      vim.env.PRW_FAKE_GH_SLOW = nil
+      truthy(v.loading, "the reload finished before the save")
+      wait_for(function()
+        return not v.loading
+      end, "reload")
+      -- GitHub answered before the save: the toggle wins.
+      truthy(v.viewed["src/app.lua"], "toggle undone by the reload")
+      -- A load started after the save has the final say.
+      review.action("refresh")
+      wait_for(function()
+        return not v.loading
+      end, "second reload")
+      eq(nil, v.viewed["src/app.lua"])
+      eq({}, v.viewed_sync)
+      close_all_tabs()
+    end)
+
+    it("keeps the local state when saving fails, and warns once", function()
+      local v = open_pr()
+      local messages, restore = capture_notify()
+      vim.env.PRW_FAKE_GH_FAIL = "AsViewed(input"
+      on_file_row(v, 1)
+      review.action("toggle_viewed")
+      on_file_row(v, 2)
+      review.action("toggle_viewed")
+      wait_for(function()
+        return #calls("gh\tapi\tgraphql\t-f") == 2
+          and not v.viewed_sync["src/app.lua"].busy
+          and not v.viewed_sync["docs/new file.md"].busy
+      end, "both calls failed")
+      vim.env.PRW_FAKE_GH_FAIL = nil
+      truthy(v.viewed["src/app.lua"] and v.viewed["docs/new file.md"], "local state lost")
+      local warnings = vim.tbl_filter(function(m)
+        return m.level == vim.log.levels.WARN
+      end, messages)
+      eq(1, #warnings, vim.inspect(messages))
+      truthy(warnings[1].msg:find("Could not save viewed files on GitHub", 1, true))
+      truthy(warnings[1].msg:find("Validation Failed", 1, true))
+      -- A reload keeps the files toggled here over GitHub's state.
+      review.action("refresh")
+      wait_for(function()
+        return not v.loading
+      end, "reload")
+      restore()
+      eq({ ["src/app.lua"] = true, ["docs/new file.md"] = true, ["img/logo.png"] = true }, v.viewed)
+      -- Toggling again saves the new state and drops the local override.
+      on_file_row(v, 1)
+      review.action("toggle_viewed")
+      wait_for(function()
+        local sync = v.viewed_sync["src/app.lua"]
+        return not sync.busy and sync.saved_gen ~= nil
+      end, "retry")
+      eq(nil, v.viewed["src/app.lua"])
+      close_all_tabs()
+    end)
+
+    it("keeps working locally when the viewed state cannot be loaded", function()
+      local messages, restore = capture_notify()
+      vim.env.PRW_FAKE_GH_FAIL = "graphql --paginate"
+      local v = open_pr()
+      vim.env.PRW_FAKE_GH_FAIL = nil
+      restore()
+      eq({}, v.viewed)
+      truthy(messages[#messages].msg:find("Could not load viewed files from GitHub", 1, true), vim.inspect(messages))
+      truthy(buf_lines(v.diff_buf)[1] == "M src/app.lua", "diff not rendered")
+      on_file_row(v, 3)
+      review.action("toggle_viewed")
+      truthy(v.viewed["old.txt"])
+      wait_for(function()
+        return settled(v)
+      end, "sync")
+      close_all_tabs()
+    end)
+  end)
+
   it("submits reviews with the chosen event", function()
     open_pr()
     local select = vim.ui.select
