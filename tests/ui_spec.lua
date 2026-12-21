@@ -197,7 +197,7 @@ describe("pull request view", function()
     local v = open_pr()
     eq(1, #calls("gh\tapi\tgraphql\t--paginate"), "threads query")
     eq(
-      { id = "PRRT_101", resolved = false, can_resolve = true, can_unresolve = true, can_reply = true },
+      { id = "PRRT_101", resolved = false, can_resolve = true, can_unresolve = false, can_reply = true },
       v.threads[101]
     )
     local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
@@ -298,12 +298,17 @@ describe("pull request view", function()
     local call = calls("gh\tapi\tgraphql\t-f")[1]
     truthy(call.args[5]:find("{ resolveReviewThread(", 1, true), call.args[5])
     eq("id=PRRT_101", call.args[7])
+    truthy(call.args[5]:find("viewerCanUnresolve", 1, true), "mutation must return the new permissions")
+    -- GitHub only allows unresolving a resolved thread; the permissions follow the new state.
+    eq({ false, true }, { v.threads[101].can_resolve, v.threads[101].can_unresolve })
     reset_log()
     review.action("resolve")
     wait_for(function()
       return not v.threads[101].resolved
     end, "thread unresolved")
     truthy(calls("gh\tapi\tgraphql\t-f")[1].args[5]:find("unresolveReviewThread", 1, true))
+    eq("id=PRRT_101", calls("gh\tapi\tgraphql\t-f")[1].args[7])
+    eq({ true, false }, { v.threads[101].can_resolve, v.threads[101].can_unresolve })
     -- The second thread is resolved but the viewer may not unresolve it: nothing is sent.
     vim.ui.select = function(items, _, cb)
       cb(items[2])

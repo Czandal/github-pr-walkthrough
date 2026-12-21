@@ -17,6 +17,11 @@ if [ -n "${PRW_FAKE_GH_FAIL:-}" ] && [[ "$*" == *"$PRW_FAKE_GH_FAIL"* ]]; then
   echo "gh: Validation Failed (HTTP 422)" >&2
   exit 1
 fi
+# Thread id of a GraphQL mutation (-f id=...), echoed back like GitHub does.
+thread_id=""
+for a in "$@"; do
+  case "$a" in id=*) thread_id="${a#id=}" ;; esac
+done
 case "$*" in
   "search prs --review-requested=@me"*) cat "$fx/search_review.json" ;;
   "search prs --assignee=@me"*) cat "$fx/search_assigned.json" ;;
@@ -29,9 +34,9 @@ case "$*" in
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
   "api graphql --paginate -f query="*) cat "$fx/threads.ndjson" ;;
   "api graphql -f query=mutation"*unresolveReviewThread*)
-    echo '{"data":{"unresolveReviewThread":{"thread":{"id":"x","isResolved":false}}}}' ;;
+    printf '{"data":{"unresolveReviewThread":{"thread":{"id":"%s","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"viewerCanReply":true}}}}\n' "$thread_id" ;;
   "api graphql -f query=mutation"*resolveReviewThread*)
-    echo '{"data":{"resolveReviewThread":{"thread":{"id":"x","isResolved":true}}}}' ;;
+    printf '{"data":{"resolveReviewThread":{"thread":{"id":"%s","isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":true,"viewerCanReply":true}}}}\n' "$thread_id" ;;
   "api repos/octo/app/compare/"*) echo "cccccccccccccccccccccccccccccccccccccccc" ;;
   "api -H Accept: application/vnd.github.raw repos/octo/app/contents/"*) printf 'line one\nline two\n' ;;
   *) echo "fake gh: unexpected call: $*" >&2; exit 1 ;;

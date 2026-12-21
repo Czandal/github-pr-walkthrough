@@ -712,20 +712,18 @@ function actions.resolve(v)
       return util.notify(("The thread on %s is already being updated"):format(where))
     end
     v.resolving[root.id] = true
-    gh.set_thread_resolved(state.id, resolve, function(err, resolved)
+    gh.set_thread_resolved(state.id, resolve, function(err, new_state)
       v.resolving[root.id] = nil
       if err then
         return util.error(("Could not %s the thread on %s: %s"):format(verb, where, err))
       end
-      util.notify(("Thread on %s %s"):format(where, resolved and "resolved" or "unresolved"))
+      util.notify(("Thread on %s %s"):format(where, new_state.resolved and "resolved" or "unresolved"))
+      -- A load may have finished meanwhile and replaced the table. The permissions change with the
+      -- resolved state (GitHub allows resolving only unresolved threads and vice versa), so take them all.
+      v.threads[root.id] = new_state
       if v.loading then
         -- The load in flight may have fetched the old state; a new one supersedes it.
         return load(v)
-      end
-      -- A load may have finished meanwhile and replaced the states; update the current ones.
-      local current = v.threads and v.threads[root.id]
-      if current then
-        current.resolved = resolved
       end
       draw_diff(v)
     end)

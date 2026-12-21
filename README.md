@@ -223,4 +223,7 @@ make lint   # luacheck and stylua --check
 
 - Inline comments are posted one by one (each one notifies the author), not batched into a pending review.
 - "Viewed" marks are kept for the Neovim session only and are not synced to GitHub.
+- In the pull request buffers `gr` resolves threads at once (it does not wait for a second key), so Neovim 0.11's
+  built-in `grn`/`grr`/`gra`/`gri` LSP keys are not available there; those buffers have no language server anyway.
+  Remap `keymaps.pr.resolve` if you prefer another key.
 - Syntax highlighting parses each hunk as a fragment, so constructs cut by a hunk boundary can be coloured imperfectly.

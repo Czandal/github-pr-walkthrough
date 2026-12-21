@@ -398,9 +398,22 @@ local THREADS_JQ = ".data.repository.pullRequest.reviewThreads.nodes[] | "
 ---@class PrwThreadState
 ---@field id string GraphQL node id of the review thread
 ---@field resolved boolean
----@field can_resolve boolean
----@field can_unresolve boolean
+---@field can_resolve boolean GitHub sets this only while the thread is unresolved
+---@field can_unresolve boolean GitHub sets this only while the thread is resolved
 ---@field can_reply boolean
+
+--- Thread state from a GraphQL PullRequestReviewThread object.
+---@param t table
+---@return PrwThreadState
+local function thread_state(t)
+  return {
+    id = t.id,
+    resolved = t.isResolved == true,
+    can_resolve = t.viewerCanResolve == true,
+    can_unresolve = t.viewerCanUnresolve == true,
+    can_reply = t.viewerCanReply == true,
+  }
+end
 
 --- Review thread states, keyed by the REST id of each thread's first comment.
 ---@param repo string owner/name
@@ -435,13 +448,7 @@ function M.review_threads(repo, number, cb)
       local threads = {}
       for _, t in ipairs(decode_lines(res.stdout)) do
         if type(t.root) == "number" and type(t.id) == "string" then
-          threads[t.root] = {
-            id = t.id,
-            resolved = t.isResolved == true,
-            can_resolve = t.viewerCanResolve == true,
-            can_unresolve = t.viewerCanUnresolve == true,
-            can_reply = t.viewerCanReply == true,
-          }
+          threads[t.root] = thread_state(t)
         end
       end
       cb(nil, threads)
@@ -452,13 +459,17 @@ end
 --- Resolve or unresolve a review thread.
 ---@param thread_id string GraphQL node id
 ---@param resolved boolean true resolves, false unresolves
----@param cb fun(err: string|nil, resolved: boolean|nil) the state GitHub reports afterwards
+---@param cb fun(err: string|nil, state: PrwThreadState|nil) the state GitHub reports afterwards,
+--- including the permissions, which change with the resolved state
 function M.set_thread_resolved(thread_id, resolved, cb)
   if type(thread_id) ~= "string" or thread_id == "" then
     return cb("missing review thread id", nil)
   end
   local field = resolved and "resolveReviewThread" or "unresolveReviewThread"
-  local query = ("mutation($id: ID!) { %s(input: {threadId: $id}) { thread { id isResolved } } }"):format(field)
+  local query = (
+    "mutation($id: ID!) { %s(input: {threadId: $id}) "
+    .. "{ thread { id isResolved viewerCanResolve viewerCanUnresolve viewerCanReply } } }"
+  ):format(field)
   M.run({ "api", "graphql", "-f", "query=" .. query, "-f", "id=" .. thread_id }, nil, function(res)
     if res.code ~= 0 then
       return cb(api_error(res), nil)
@@ -468,10 +479,10 @@ function M.set_thread_resolved(thread_id, resolved, cb)
       and type(data.data) == "table"
       and type(data.data[field]) == "table"
       and data.data[field].thread
-    if type(thread) ~= "table" or type(thread.isResolved) ~= "boolean" then
+    if type(thread) ~= "table" or type(thread.id) ~= "string" or type(thread.isResolved) ~= "boolean" then
       return cb("unexpected response from GitHub", nil)
     end
-    cb(nil, thread.isResolved)
+    cb(nil, thread_state(thread))
   end)
 end
 
