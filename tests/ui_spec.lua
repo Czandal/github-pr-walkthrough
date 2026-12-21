@@ -1,0 +1,484 @@
+-- End-to-end flows against the fake gh and claude executables in tests/bin.
+local util = require("pr-walkthrough.util")
+local config = require("pr-walkthrough.config")
+local prw = require("pr-walkthrough")
+local review = require("pr-walkthrough.ui.review")
+local ai = require("pr-walkthrough.ai")
+
+local log_path = vim.env.PRW_TEST_LOG
+
+local function calls(prefix)
+  local out = {}
+  for line in (util.read_file(log_path) or ""):gmatch("[^\n]+") do
+    out[#out + 1] = line
+  end
+  local filtered = {}
+  for i, line in ipairs(out) do
+    if line:sub(1, #prefix) == prefix then
+      local stdin = out[i + 1] and out[i + 1]:match("^STDIN\t(.*)$")
+      filtered[#filtered + 1] = { args = vim.split(line, "\t"), stdin = stdin and stdin:gsub("\r", "\n") }
+    end
+  end
+  return filtered
+end
+
+local function reset_log()
+  util.write_file(log_path, "")
+end
+
+local function buf_lines(buf)
+  return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+end
+
+local function has(list, value)
+  return vim.tbl_contains(list, value)
+end
+
+local function find_row(lines, text)
+  for i, l in ipairs(lines) do
+    if l == text then
+      return i
+    end
+  end
+end
+
+--- Type text into the floating editor that is focused and submit it with <C-s>.
+local function submit_float(text)
+  local buf = vim.api.nvim_get_current_buf()
+  truthy(vim.api.nvim_win_get_config(0).relative ~= "", "no floating editor is focused")
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
+  vim.cmd.stopinsert()
+  local map = vim.fn.maparg("<C-S>", "n", false, true)
+  truthy(map.callback, "submit mapping missing")
+  map.callback()
+end
+
+local function close_all_tabs()
+  pcall(vim.cmd, "silent! only")
+  pcall(vim.cmd, "silent! tabonly")
+  vim.cmd("enew")
+end
+
+local function open_pr()
+  reset_log()
+  local v = review.open("octo/app", 12)
+  wait_for(function()
+    return v.pr ~= nil
+  end, "pull request load")
+  return v
+end
+
+prw.setup({ repos = { roots = {} } })
+
+describe("pull request list", function()
+  it("shows open pull requests grouped by reason", function()
+    reset_log()
+    prw.list()
+    local buf = vim.api.nvim_get_current_buf()
+    wait_for(function()
+      return has(buf_lines(buf), "Review requested (1)")
+    end, "list render")
+    local lines = buf_lines(buf)
+    truthy(has(lines, "Assigned to you (1)"))
+    truthy(has(lines, "Created by you (2)"))
+    eq(3, #calls("gh\tsearch\tprs"))
+    -- The cursor starts on the first pull request.
+    truthy(vim.api.nvim_get_current_line():find("#12", 1, true))
+    close_all_tabs()
+  end)
+end)
+
+describe("pull request view", function()
+  it("renders the files panel and the diff with review comments", function()
+    local v = open_pr()
+    local diff_lines = buf_lines(v.diff_buf)
+    eq("M src/app.lua", diff_lines[1])
+    truthy(has(diff_lines, "A docs/new file.md"))
+    local files = table.concat(buf_lines(v.files_buf), "\n")
+    truthy(files:find("octo/app#12", 1, true))
+    truthy(files:find("Add step to run", 1, true))
+    truthy(files:find("Files (5)", 1, true))
+    truthy(files:find("local: not found", 1, true))
+    local marks = vim.api.nvim_buf_get_extmarks(v.diff_buf, -1, 0, -1, { details = true })
+    local comment_seen = false
+    for _, m in ipairs(marks) do
+      for _, vl in ipairs(m[4].virt_lines or {}) do
+        comment_seen = comment_seen or vl[1][1]:find("Why a default of 1?", 1, true) ~= nil
+      end
+    end
+    truthy(comment_seen, "review comment not shown")
+    close_all_tabs()
+  end)
+
+  it("navigates files and hunks and folds viewed files", function()
+    local v = open_pr()
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    review.action("next_file")
+    eq(v.rendered.file_rows[2], vim.api.nvim_win_get_cursor(0)[1])
+    review.action("prev_file")
+    eq(1, vim.api.nvim_win_get_cursor(0)[1])
+    review.action("next_hunk")
+    eq(v.rendered.hunk_rows[1], vim.api.nvim_win_get_cursor(0)[1])
+    review.action("toggle_viewed")
+    truthy(v.viewed["src/app.lua"])
+    eq(1, vim.fn.foldclosed(1))
+    eq(v.rendered.file_rows[2], vim.api.nvim_win_get_cursor(0)[1])
+    truthy(buf_lines(v.files_buf)[9]:find("^✓"))
+    close_all_tabs()
+  end)
+
+  it("posts an inline comment on the line under the cursor", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    reset_log()
+    review.action("comment")
+    submit_float("Consider a guard\nfor negative steps")
+    wait_for(function()
+      return #calls("gh\tapi\t--paginate") > 0
+    end, "comments reload")
+    local post = calls("gh\tapi\t--method\tPOST")[1]
+    truthy(post, "no POST call")
+    local payload = vim.json.decode(post.stdin)
+    eq({
+      body = "Consider a guard\nfor negative steps",
+      commit_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      path = "src/app.lua",
+      line = 5,
+      side = "RIGHT",
+    }, payload)
+    close_all_tabs()
+  end)
+
+  it("posts a multi-line comment from a visual selection", function()
+    local v = open_pr()
+    local first = find_row(buf_lines(v.diff_buf), "-  return x + 1")
+    reset_log()
+    review.action("comment", { first, first + 2 })
+    submit_float("Range comment")
+    wait_for(function()
+      return #calls("gh\tapi\t--method\tPOST") > 0
+    end, "post")
+    local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
+    eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })
+    close_all_tabs()
+  end)
+
+  it("reopens the editor with the text when posting fails", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    vim.env.PRW_FAKE_GH_FAIL = "--method POST"
+    review.action("comment")
+    local editor = vim.api.nvim_get_current_buf()
+    submit_float("Keep me")
+    wait_for(function()
+      local buf = vim.api.nvim_get_current_buf()
+      return buf ~= editor and vim.api.nvim_win_get_config(0).relative ~= ""
+    end, "editor reopened")
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    eq({ "Keep me" }, buf_lines(vim.api.nvim_get_current_buf()))
+    -- Cancelling a non-empty draft asks first; keep editing, then discard.
+    local confirm = vim.fn.confirm
+    local answer = 2
+    vim.fn.confirm = function()
+      return answer
+    end
+    vim.fn.maparg("q", "n", false, true).callback()
+    truthy(vim.api.nvim_win_get_config(0).relative ~= "", "draft closed without asking")
+    answer = 1
+    vim.fn.maparg("q", "n", false, true).callback()
+    vim.fn.confirm = confirm
+    eq("", vim.api.nvim_win_get_config(0).relative)
+    close_all_tabs()
+  end)
+
+  it("comments on a visual selection made with keys, and keeps v for visual mode", function()
+    local v = open_pr()
+    eq("", vim.fn.maparg("v", "n"), "v must stay visual mode")
+    local first = find_row(buf_lines(v.diff_buf), "-  return x + 1")
+    vim.api.nvim_win_set_cursor(0, { first, 0 })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("Vjjc", true, false, true), "x", false)
+    wait_for(function()
+      return vim.api.nvim_win_get_config(0).relative ~= ""
+    end, "editor from visual mode")
+    reset_log()
+    submit_float("Visual")
+    wait_for(function()
+      return #calls("gh\tapi\t--method\tPOST") > 0
+    end, "post")
+    local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
+    eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })
+    close_all_tabs()
+  end)
+
+  it("keeps folds the user closed across redraws", function()
+    local v = open_pr()
+    vim.api.nvim_win_set_cursor(0, { v.rendered.file_rows[2], 0 })
+    vim.cmd("normal! zc")
+    eq(v.rendered.file_rows[2], vim.fn.foldclosed(v.rendered.file_rows[2]))
+    vim.api.nvim_win_set_cursor(0, { v.rendered.file_rows[3], 0 })
+    review.action("toggle_viewed")
+    truthy(vim.fn.foldclosed(v.rendered.file_rows[2]) ~= -1, "manual fold lost")
+    truthy(vim.fn.foldclosed(v.rendered.file_rows[3]) ~= -1, "viewed file not folded")
+    vim.api.nvim_win_set_cursor(0, { v.rendered.file_rows[3], 0 })
+    review.action("toggle_viewed")
+    eq(-1, vim.fn.foldclosed(v.rendered.file_rows[3]), "un-viewed file stays folded")
+    close_all_tabs()
+  end)
+
+  it("submits reviews with the chosen event", function()
+    open_pr()
+    local select = vim.ui.select
+    local choice = "request_changes"
+    vim.ui.select = function(items, _, cb)
+      truthy(has(items, choice))
+      cb(choice)
+    end
+    reset_log()
+    review.action("review")
+    submit_float("Please add tests")
+    wait_for(function()
+      return #calls("gh\tpr\treview") > 0
+    end, "review call")
+    local call = calls("gh\tpr\treview")[1]
+    truthy(has(call.args, "--request-changes"))
+    truthy(has(call.args, "--body-file"))
+    eq("Please add tests", call.stdin)
+
+    choice = "approve"
+    reset_log()
+    review.action("review")
+    submit_float("")
+    wait_for(function()
+      return #calls("gh\tpr\treview") > 0
+    end, "approve call")
+    call = calls("gh\tpr\treview")[1]
+    truthy(has(call.args, "--approve"))
+    truthy(not has(call.args, "--body-file"), "empty approval must not send a body")
+
+    choice = "comment"
+    reset_log()
+    review.action("review")
+    submit_float("")
+    vim.wait(200)
+    eq(0, #calls("gh\tpr\treview"), "an empty comment review must not be sent")
+    vim.ui.select = select
+    close_all_tabs()
+  end)
+
+  it("opens a file side by side against the merge base", function()
+    local v = open_pr()
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    local tabs = #vim.api.nvim_list_tabpages()
+    review.action("side_by_side")
+    wait_for(function()
+      return #vim.api.nvim_list_tabpages() > tabs
+    end, "diff tab")
+    local wins = vim.api.nvim_tabpage_list_wins(0)
+    eq(2, #wins)
+    truthy(vim.wo[wins[1]].diff and vim.wo[wins[2]].diff)
+    truthy(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(wins[1])):find("@ccccccc/src/app.lua", 1, true))
+    eq(1, #calls("gh\tapi\trepos/octo/app/compare/"))
+    truthy(v.merge_base)
+    close_all_tabs()
+  end)
+end)
+
+describe("AI assistant", function()
+  local function answered(key, n)
+    wait_for(function()
+      local conv = ai.get(key)
+      return not conv.running and #calls("claude") >= n
+    end, "claude answer")
+  end
+
+  it("keeps one session per pull request and sends the context once", function()
+    ai._reset()
+    local v = open_pr()
+    local key = v.pr.key
+    local row = find_row(buf_lines(v.diff_buf), "+  step = step or 1")
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    reset_log()
+    review.action("skill:explain")
+    answered(key, 1)
+    local first = calls("claude")[1]
+    truthy(has(first.args, "--session-id"))
+    truthy(not has(first.args, "--resume"))
+    truthy(first.stdin:find("# octo/app#12: Add step to run", 1, true), "context missing from the first message")
+    truthy(first.stdin:find("About `src/app.lua`", 1, true))
+    local session_id = first.args[vim.fn.index(first.args, "--session-id") + 2]
+
+    local conv = ai.get(key)
+    local text = {}
+    for _, e in ipairs(conv.transcript) do
+      text[#text + 1] = e.role .. ":" .. e.text
+    end
+    eq("assistant:Hello ", text[2])
+    eq("tool:Read src/app.lua", text[3])
+    eq("assistant:world", text[4])
+    truthy(conv.session.established)
+
+    -- A follow-up resumes the same session without resending the diff.
+    review.action("skill:files")
+    answered(key, 2)
+    local second = calls("claude")[2]
+    eq(session_id, second.args[vim.fn.index(second.args, "--resume") + 2])
+    truthy(not second.stdin:find("## Diff", 1, true), "context was sent again")
+
+    -- The chat window shows the conversation.
+    local chat_buf = vim.fn.bufnr("prw://chat/octo/app#12")
+    truthy(chat_buf ~= -1)
+    wait_for(function()
+      return has(buf_lines(chat_buf), "## Claude")
+    end, "chat render")
+
+    -- Flushing starts a new session with the full context again.
+    ai.flush(key)
+    review.action("skill:files")
+    answered(key, 3)
+    local third = calls("claude")[3]
+    truthy(has(third.args, "--session-id"))
+    truthy(third.args[vim.fn.index(third.args, "--session-id") + 2] ~= session_id)
+    truthy(third.stdin:find("## Diff", 1, true))
+    close_all_tabs()
+  end)
+
+  it("queues a question asked while an answer is running", function()
+    ai._reset()
+    ai.flush("https://github.com/octo/app/pull/12")
+    local v = open_pr()
+    reset_log()
+    vim.env.PRW_FAKE_SLOW = "1"
+    review.action("skill:files")
+    wait_for(function()
+      return #calls("claude") == 1
+    end, "first call")
+    vim.env.PRW_FAKE_SLOW = nil
+    review.action("skill:files")
+    local t = ai.get(v.pr.key).transcript
+    truthy(t[#t].text:find("Queued (sent when the current answer is done): **files**", 1, true), t[#t].text)
+    wait_for(function()
+      return #calls("claude") == 2 and not ai.is_running(v.pr.key)
+    end, "queued question sent", 10000)
+    truthy(has(calls("claude")[2].args, "--resume"))
+    close_all_tabs()
+  end)
+
+  it("persists the session and recovers when it is gone", function()
+    ai._reset()
+    local v = open_pr()
+    local key = v.pr.key
+    -- Reloaded from disk after the previous test.
+    local conv = ai.get(key)
+    truthy(conv.session and conv.session.established, "session not persisted")
+    reset_log()
+    local marker = vim.env.PRW_TEST_TMP .. "/missing"
+    util.write_file(marker, "1")
+    vim.env.PRW_FAKE_MISSING = marker
+    review.action("skill:files")
+    answered(key, 2)
+    vim.env.PRW_FAKE_MISSING = nil
+    local c = calls("claude")
+    truthy(has(c[1].args, "--resume"))
+    truthy(has(c[2].args, "--session-id"))
+    truthy(c[2].stdin:find("## Diff", 1, true))
+    eq(nil, ai.get(key).running)
+    close_all_tabs()
+  end)
+
+  it("cancels an answer that is streaming and keeps the session", function()
+    ai._reset()
+    ai.flush("https://github.com/octo/app/pull/12")
+    local v = open_pr()
+    reset_log()
+    vim.env.PRW_FAKE_SLOW = "1"
+    review.action("skill:files")
+    wait_for(function()
+      local s = ai.get(v.pr.key).session
+      return s and s.established
+    end, "session started")
+    review.action("skill:files") -- queued, must be dropped by the cancel
+    ai.cancel(v.pr.key)
+    wait_for(function()
+      return not ai.is_running(v.pr.key)
+    end, "cancel")
+    vim.env.PRW_FAKE_SLOW = nil
+    local t = ai.get(v.pr.key).transcript
+    eq("Cancelled.", t[#t - 1].text)
+    eq("1 queued question(s) not sent; ask again when ready.", t[#t].text)
+    truthy(ai.get(v.pr.key).session, "an established session is kept")
+    eq(1, #calls("claude"), "nothing else was sent after the cancel")
+    close_all_tabs()
+  end)
+
+  it("cancels a running answer", function()
+    ai._reset()
+    ai.flush("https://github.com/octo/app/pull/12")
+    local v = open_pr()
+    -- Cancel before the provider reports the session: the id must not be reused.
+    config.setup({ ai = { cmd = "sleep-claude" }, repos = { roots = {} } })
+    review.action("skill:files")
+    truthy(ai.is_running(v.pr.key))
+    ai.cancel(v.pr.key)
+    wait_for(function()
+      return not ai.is_running(v.pr.key)
+    end, "cancel")
+    config.setup({ repos = { roots = {} } })
+    local last = ai.get(v.pr.key).transcript
+    eq("Cancelled.", last[#last].text)
+    -- The half-created session is never resumed.
+    eq(nil, ai.get(v.pr.key).session)
+    close_all_tabs()
+  end)
+
+  it("reports a missing executable instead of raising", function()
+    ai._reset()
+    config.setup({ ai = { cmd = "definitely-not-claude" }, repos = { roots = {} } })
+    local v = open_pr()
+    review.action("skill:files")
+    wait_for(function()
+      return not ai.is_running(v.pr.key)
+    end, "error")
+    local t = ai.get(v.pr.key).transcript
+    eq("error", t[#t].role)
+    truthy(t[#t].text:find("definitely-not-claude", 1, true))
+    config.setup({ repos = { roots = {} } })
+    close_all_tabs()
+  end)
+end)
+
+describe("command", function()
+  it("dispatches subcommands and completes them", function()
+    local items = require("pr-walkthrough").complete("", "PRWalkthrough ")
+    truthy(has(items, "list") and has(items, "open") and has(items, "flush"))
+    eq({ "explain" }, require("pr-walkthrough").complete("ex", "PRWalkthrough skill ex"))
+    reset_log()
+    vim.cmd("PRWalkthrough octo/app#12")
+    local v = review.current()
+    truthy(v and v.number == 12)
+    wait_for(function()
+      return v.pr ~= nil
+    end, "load via command")
+    close_all_tabs()
+  end)
+end)
+
+describe("syntax highlighting", function()
+  it("highlights code in the diff with tree-sitter when a parser exists", function()
+    local v = open_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  step = step or 1")
+    local marks = vim.api.nvim_buf_get_extmarks(v.diff_buf, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })
+    local groups = {}
+    for _, m in ipairs(marks) do
+      if m[4].hl_group then
+        groups[#groups + 1] = m[4].hl_group
+      end
+    end
+    truthy(
+      vim.tbl_contains(groups, "@keyword.operator.lua") or vim.tbl_contains(groups, "@variable.lua"),
+      "no lua captures: " .. vim.inspect(groups)
+    )
+    close_all_tabs()
+  end)
+end)

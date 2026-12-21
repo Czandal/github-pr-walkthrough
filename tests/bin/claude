@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Fake Claude Code CLI for the test suite: logs the call and streams a canned answer.
+set -u
+log="${PRW_TEST_LOG:?}"
+stdin="$(cat)"
+sid=""
+resume=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+  if [ "$prev" = "--resume" ]; then sid="$a"; resume=1; fi
+  prev="$a"
+done
+{
+  printf 'claude\tcwd=%s' "$PWD"
+  for a in "$@"; do printf '\t%s' "$a"; done
+  printf '\n'
+  printf 'STDIN\t%s\n' "$(printf '%s' "$stdin" | tr '\n' '\r')"
+} >>"$log"
+if [ "$resume" = 1 ] && [ -n "${PRW_FAKE_MISSING:-}" ] && [ -f "$PRW_FAKE_MISSING" ]; then
+  rm -f "$PRW_FAKE_MISSING"
+  # What Claude Code prints for an unknown session id.
+  echo "No conversation found with session ID: $sid" >&2
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: %s"],"session_id":"%s"}\n' "$sid" "$sid"
+  exit 1
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
+if [ -n "${PRW_FAKE_SLOW:-}" ]; then sleep 5; fi
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}\n'
+printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/app.lua"}}]}}\n'
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}}\n'
+printf '{"type":"stream_event","parent_tool_use_id":"t1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"SUBAGENT"}}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"result":"Hello world","session_id":"%s","total_cost_usd":0.01}\n' "$sid"

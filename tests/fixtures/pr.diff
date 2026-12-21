@@ -1,0 +1,48 @@
+diff --git a/src/app.lua b/src/app.lua
+index 1111111..2222222 100644
+--- a/src/app.lua
++++ b/src/app.lua
+@@ -1,6 +1,7 @@
+ local M = {}
+ 
+-function M.run(x)
+-  return x + 1
++function M.run(x, step)
++  step = step or 1
++  return x + step
+ end
+ 
+@@ -20,2 +21,3 @@ function M.stop()
+   return true
+ end
++-- trailing
+diff --git a/docs/new file.md b/docs/new file.md
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/docs/new file.md
+@@ -0,0 +1,2 @@
++# Title
++Body
+\ No newline at end of file
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+index 4444444..0000000
+--- a/old.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-gone
+-too
+diff --git a/lib/a.lua b/lib/b.lua
+similarity index 90%
+rename from lib/a.lua
+rename to lib/b.lua
+index 5555555..6666666 100644
+--- a/lib/a.lua
++++ b/lib/b.lua
+@@ -3,1 +3,1 @@
+-old name
++new name
+diff --git a/img/logo.png b/img/logo.png
+index 7777777..8888888 100644
+Binary files a/img/logo.png and b/img/logo.png differ

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fake Claude Code that never answers, for cancelling before the session starts.
+cat >/dev/null
+sleep 10

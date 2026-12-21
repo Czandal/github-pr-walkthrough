@@ -1,0 +1,374 @@
+--- Thin asynchronous wrapper around the GitHub CLI.
+local config = require("pr-walkthrough.config")
+local util = require("pr-walkthrough.util")
+local diff = require("pr-walkthrough.diff")
+
+local M = {}
+
+local SEARCH_FIELDS = "number,title,repository,url,author,isDraft,updatedAt,labels"
+local VIEW_FIELDS = table.concat({
+  "id",
+  "number",
+  "title",
+  "body",
+  "url",
+  "state",
+  "isDraft",
+  "author",
+  "baseRefName",
+  "headRefName",
+  "baseRefOid",
+  "headRefOid",
+  "additions",
+  "deletions",
+  "changedFiles",
+  "reviewDecision",
+  "createdAt",
+  "updatedAt",
+  "labels",
+  "reviews",
+  "comments",
+}, ",")
+
+--- Reasons a pull request shows in the list, in display priority.
+M.REASONS = {
+  { key = "review_requested", flag = "--review-requested=@me", label = "Review requested" },
+  { key = "assigned", flag = "--assignee=@me", label = "Assigned to you" },
+  { key = "authored", flag = "--author=@me", label = "Created by you" },
+}
+
+---@param args string[]
+---@param opts table|nil
+---@param cb fun(res: PrwSystemResult)
+function M.run(args, opts, cb)
+  local cmd = { config.options.gh_cmd }
+  vim.list_extend(cmd, args)
+  opts = vim.tbl_extend("force", { env = { GH_PROMPT_DISABLED = "1", NO_COLOR = "1", GH_PAGER = "" } }, opts or {})
+  util.system(cmd, opts, cb)
+end
+
+--- Run gh and decode its JSON output.
+---@param args string[]
+---@param cb fun(err: string|nil, data: any)
+function M.json(args, cb)
+  M.run(args, nil, function(res)
+    if res.code ~= 0 then
+      return cb(util.first_error_line(res.stderr ~= "" and res.stderr or res.stdout), nil)
+    end
+    local data, err = util.json_decode(res.stdout)
+    if err then
+      return cb("could not parse gh output: " .. err, nil)
+    end
+    cb(nil, data)
+  end)
+end
+
+---@class PrwListItem
+---@field repo string owner/name
+---@field number integer
+---@field title string
+---@field url string
+---@field author string
+---@field draft boolean
+---@field updated_at string
+---@field labels string[]
+---@field reasons table<string, boolean>
+---@field reason string primary reason key
+
+--- Merge search results of several queries into one list, one entry per pull request.
+---@param results table<string, table[]> reason key -> gh search results
+---@return PrwListItem[]
+function M.merge_search(results)
+  local by_url, items = {}, {}
+  for _, reason in ipairs(M.REASONS) do
+    for _, pr in ipairs(results[reason.key] or {}) do
+      local item = by_url[pr.url]
+      if not item then
+        local labels = {}
+        for _, l in ipairs(pr.labels or {}) do
+          labels[#labels + 1] = l.name
+        end
+        item = {
+          repo = pr.repository and pr.repository.nameWithOwner or "",
+          number = pr.number,
+          title = pr.title or "",
+          url = pr.url,
+          author = pr.author and pr.author.login or "",
+          draft = pr.isDraft == true,
+          updated_at = pr.updatedAt or "",
+          labels = labels,
+          reasons = {},
+          reason = reason.key,
+        }
+        by_url[pr.url] = item
+        items[#items + 1] = item
+      end
+      item.reasons[reason.key] = true
+    end
+  end
+  local rank = {}
+  for i, r in ipairs(M.REASONS) do
+    rank[r.key] = i
+  end
+  table.sort(items, function(a, b)
+    if a.reason ~= b.reason then
+      return rank[a.reason] < rank[b.reason]
+    end
+    return a.updated_at > b.updated_at
+  end)
+  return items
+end
+
+--- Open pull requests the user created, is assigned to or is asked to review.
+---@param cb fun(err: string|nil, items: PrwListItem[]|nil, partial_errors: string[]|nil)
+function M.list_prs(cb)
+  local pending, results, errors = #M.REASONS, {}, {}
+  for _, reason in ipairs(M.REASONS) do
+    M.json({
+      "search",
+      "prs",
+      reason.flag,
+      "--state=open",
+      "--limit=" .. tostring(config.options.list_limit),
+      "--json",
+      SEARCH_FIELDS,
+    }, function(err, data)
+      if err then
+        errors[#errors + 1] = reason.label .. ": " .. err
+      else
+        results[reason.key] = data or {}
+      end
+      pending = pending - 1
+      if pending == 0 then
+        if #errors == #M.REASONS then
+          return cb(errors[1], nil, errors)
+        end
+        cb(nil, M.merge_search(results), #errors > 0 and errors or nil)
+      end
+    end)
+  end
+end
+
+--- Parse "owner/name#12", a pull request URL, or a bare number.
+---@param ref string
+---@return {repo: string|nil, number: integer}|nil
+function M.parse_ref(ref)
+  ref = vim.trim(ref or "")
+  local owner, name, num = ref:match("^https?://[^/]+/([^/]+)/([^/]+)/pull/(%d+)")
+  if owner then
+    return { repo = owner .. "/" .. name, number = tonumber(num) }
+  end
+  local repo, n = ref:match("^([%w%._%-]+/[%w%._%-]+)#(%d+)$")
+  if repo then
+    return { repo = repo, number = tonumber(n) }
+  end
+  n = ref:match("^#?(%d+)$")
+  if n then
+    return { repo = nil, number = tonumber(n) }
+  end
+  return nil
+end
+
+--- Repository "owner/name" from a pull request URL.
+---@param url string
+---@return string|nil
+function M.repo_from_url(url)
+  local owner, name = (url or ""):match("^https?://[^/]+/([^/]+)/([^/]+)/pull/")
+  return owner and (owner .. "/" .. name) or nil
+end
+
+local function repo_args(repo)
+  return repo and { "-R", repo } or {}
+end
+
+--- Pull request metadata. Without repo, gh resolves the number in the current directory's repository.
+---@param repo string|nil
+---@param number integer
+---@param cb fun(err: string|nil, data: table|nil)
+function M.view(repo, number, cb)
+  local args = { "pr", "view", tostring(number) }
+  vim.list_extend(args, repo_args(repo))
+  vim.list_extend(args, { "--json", VIEW_FIELDS })
+  M.json(args, cb)
+end
+
+--- Parsed diff of a pull request. Falls back to the files API when GitHub refuses a full diff.
+---@param repo string
+---@param number integer
+---@param cb fun(err: string|nil, files: PrwFile[]|nil, raw: string|nil)
+function M.diff(repo, number, cb)
+  M.run({ "pr", "diff", tostring(number), "-R", repo, "--color=never" }, nil, function(res)
+    if res.code == 0 then
+      return cb(nil, diff.parse(res.stdout), res.stdout)
+    end
+    local first_err = util.first_error_line(res.stderr)
+    M.api_lines(("repos/%s/pulls/%d/files?per_page=100"):format(repo, number), function(err, entries)
+      if err then
+        return cb(first_err, nil, nil)
+      end
+      local files = diff.from_api_files(entries or {})
+      local raw = {}
+      for _, f in ipairs(files) do
+        raw[#raw + 1] = ("diff --git a/%s b/%s"):format(f.old_path, f.path)
+        vim.list_extend(raw, f.patch)
+      end
+      cb(nil, files, table.concat(raw, "\n"))
+    end)
+  end)
+end
+
+--- GET a paginated list endpoint; every array element is decoded.
+---@param endpoint string
+---@param cb fun(err: string|nil, items: table[]|nil)
+function M.api_lines(endpoint, cb)
+  M.run({ "api", "--paginate", endpoint, "--jq", ".[]" }, nil, function(res)
+    if res.code ~= 0 then
+      return cb(util.first_error_line(res.stderr), nil)
+    end
+    local items = {}
+    for line in res.stdout:gmatch("[^\n]+") do
+      local item = util.json_decode(line)
+      if type(item) == "table" then
+        items[#items + 1] = item
+      end
+    end
+    cb(nil, items)
+  end)
+end
+
+--- Inline review comments of a pull request.
+---@param repo string
+---@param number integer
+---@param cb fun(err: string|nil, comments: table[]|nil)
+function M.review_comments(repo, number, cb)
+  M.api_lines(("repos/%s/pulls/%d/comments?per_page=100"):format(repo, number), cb)
+end
+
+M.REVIEW_EVENTS = {
+  approve = { flag = "--approve", label = "Approve", body_required = false },
+  comment = { flag = "--comment", label = "Comment", body_required = true },
+  request_changes = { flag = "--request-changes", label = "Request changes", body_required = true },
+}
+
+--- Submit a review.
+---@param repo string
+---@param number integer
+---@param event "approve"|"comment"|"request_changes"
+---@param body string
+---@param cb fun(err: string|nil)
+function M.review(repo, number, event, body, cb)
+  local ev = M.REVIEW_EVENTS[event]
+  if not ev then
+    return cb("unknown review event " .. tostring(event))
+  end
+  if ev.body_required and vim.trim(body) == "" then
+    return cb(ev.label .. " needs a message")
+  end
+  local args = { "pr", "review", tostring(number), "-R", repo, ev.flag }
+  local opts = nil
+  if vim.trim(body) ~= "" then
+    vim.list_extend(args, { "--body-file", "-" })
+    opts = { stdin = body }
+  end
+  M.run(args, opts, function(res)
+    cb(res.code ~= 0 and util.first_error_line(res.stderr) or nil)
+  end)
+end
+
+---@class PrwCommentTarget
+---@field path string
+---@field line integer
+---@field side "LEFT"|"RIGHT"
+---@field start_line integer|nil
+---@field start_side "LEFT"|"RIGHT"|nil
+
+--- Post a single inline comment on the pull request diff.
+---@param repo string
+---@param number integer
+---@param commit_id string head commit of the pull request
+---@param target PrwCommentTarget
+---@param body string
+---@param cb fun(err: string|nil, comment: table|nil)
+function M.add_comment(repo, number, commit_id, target, body, cb)
+  if vim.trim(body) == "" then
+    return cb("comment is empty", nil)
+  end
+  local payload = {
+    body = body,
+    commit_id = commit_id,
+    path = target.path,
+    line = target.line,
+    side = target.side,
+  }
+  if target.start_line and (target.start_line ~= target.line or target.start_side ~= target.side) then
+    payload.start_line = target.start_line
+    payload.start_side = target.start_side
+  end
+  M.run(
+    { "api", "--method", "POST", ("repos/%s/pulls/%d/comments"):format(repo, number), "--input", "-" },
+    { stdin = vim.json.encode(payload) },
+    function(res)
+      if res.code ~= 0 then
+        local data = util.json_decode(res.stdout)
+        local msg = type(data) == "table" and data.message or util.first_error_line(res.stderr)
+        return cb(msg, nil)
+      end
+      cb(nil, util.json_decode(res.stdout))
+    end
+  )
+end
+
+--- Merge base of the pull request, which GitHub diffs the head against.
+---@param repo string
+---@param base string
+---@param head string
+---@param cb fun(err: string|nil, sha: string|nil)
+function M.merge_base(repo, base, head, cb)
+  M.run(
+    { "api", ("repos/%s/compare/%s...%s"):format(repo, base, head), "--jq", ".merge_base_commit.sha" },
+    nil,
+    function(res)
+      local sha = vim.trim(res.stdout)
+      if res.code ~= 0 or not sha:match("^%x+$") then
+        return cb(util.first_error_line(res.stderr), nil)
+      end
+      cb(nil, sha)
+    end
+  )
+end
+
+--- Raw content of a file at a commit.
+---@param repo string
+---@param ref string commit sha
+---@param path string
+---@param cb fun(err: string|nil, content: string|nil)
+function M.file_content(repo, ref, path, cb)
+  M.run(
+    {
+      "api",
+      "-H",
+      "Accept: application/vnd.github.raw",
+      ("repos/%s/contents/%s?ref=%s"):format(repo, util.url_path(path), ref),
+    },
+    nil,
+    function(res)
+      if res.code ~= 0 then
+        return cb(util.first_error_line(res.stderr), nil)
+      end
+      cb(nil, res.stdout)
+    end
+  )
+end
+
+--- Check out the pull request in a local clone.
+---@param repo string
+---@param number integer
+---@param cwd string
+---@param cb fun(err: string|nil)
+function M.checkout(repo, number, cwd, cb)
+  M.run({ "pr", "checkout", tostring(number), "-R", repo }, { cwd = cwd }, function(res)
+    cb(res.code ~= 0 and util.first_error_line(res.stderr) or nil)
+  end)
+end
+
+return M
