@@ -127,6 +127,7 @@ M.defaults = {
       reply = "C", -- reply to the review thread on the line
       resolve = "gr", -- resolve or unresolve the review thread on the line
       review = "R",
+      merge = "M",
       overview = "o",
       browser = "gx",
       refresh = "r",

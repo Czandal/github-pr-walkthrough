@@ -58,6 +58,7 @@ Any other plugin manager works the same way: put the repository on the runtime p
 | `:PRWalkthrough reply` | Reply to the review thread on the line under the cursor |
 | `:PRWalkthrough resolve` | Resolve the review thread on the line under the cursor, or unresolve it |
 | `:PRWalkthrough review` | Approve, comment or request changes, with the pending comments |
+| `:PRWalkthrough merge` | Merge the pull request: squash, merge commit or rebase, then choose whether to delete the source branch |
 | `:PRWalkthrough checkout` | Check the pull request out in its local clone (asks first) |
 | `:PRWalkthrough refresh` | Reload the current pull request or the list |
 
@@ -83,6 +84,7 @@ window shows the diff.
 | `C` | Reply to the review thread shown under the line |
 | `gr` | Resolve the review thread shown under the line, or unresolve it if it is resolved |
 | `R` | Submit a review with the pending comments (approve, comment or request changes), list or discard them |
+| `M` | Merge: pick squash, merge commit or rebase, then say whether to delete the source branch |
 | `o` | Description and conversation |
 | `gx` | Open in the browser |
 | `r` | Reload |

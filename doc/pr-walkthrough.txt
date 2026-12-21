@@ -58,6 +58,8 @@ Run |:checkhealth| `pr-walkthrough` to check them.
                             cursor, or unresolve it when it is resolved.
 :PRWalkthrough review       Approve, comment or request changes, sending the
                             pending comments with the review.
+:PRWalkthrough merge        Merge (squash, merge commit or rebase) after asking
+                            whether to delete the source branch.
 :PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
                             asking.
 :PRWalkthrough refresh      Reload the pull request, or the list.
@@ -88,6 +90,7 @@ Pull request view (files panel and diff) ~
   gr          resolve the review thread under the line, or unresolve it
   R           submit a review with the pending comments, list them to
               edit or delete one, or discard them all
+  M           merge the pull request
   o           description and conversation
   gx          open in the browser
   r           reload

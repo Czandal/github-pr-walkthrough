@@ -287,6 +287,36 @@ function M.review(repo, number, event, body, cb)
   end)
 end
 
+M.MERGE_METHODS = {
+  merge = { flag = "--merge", label = "Merge commit" },
+  squash = { flag = "--squash", label = "Squash and merge" },
+  rebase = { flag = "--rebase", label = "Rebase and merge" },
+}
+
+--- Merge a pull request.
+---@param repo string
+---@param number integer
+---@param method "merge"|"squash"|"rebase"
+---@param opts {delete_branch: boolean, head_sha: string|nil}
+---@param cb fun(err: string|nil)
+function M.merge(repo, number, method, opts, cb)
+  local m = M.MERGE_METHODS[method]
+  if not m then
+    return cb("unknown merge method " .. tostring(method))
+  end
+  local args = { "pr", "merge", tostring(number), "-R", repo, m.flag }
+  if opts.delete_branch then
+    args[#args + 1] = "--delete-branch"
+  end
+  -- Refuse to merge when new commits arrived after the diff was loaded.
+  if opts.head_sha and opts.head_sha ~= "" then
+    vim.list_extend(args, { "--match-head-commit", opts.head_sha })
+  end
+  M.run(args, nil, function(res)
+    cb(res.code ~= 0 and util.first_error_line(res.stderr ~= "" and res.stderr or res.stdout) or nil)
+  end)
+end
+
 ---@class PrwCommentTarget
 ---@field path string
 ---@field line integer

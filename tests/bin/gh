@@ -32,6 +32,7 @@ case "$*" in
   "pr diff 12 -R octo/app"*) cat "$fx/pr.diff" ;;
   "api --paginate repos/octo/app/pulls/12/comments"*) cat "$fx/comments.ndjson" ;;
   "pr review 12 -R octo/app"*) echo "reviewed" ;;
+  "pr merge 12 -R octo/app"*) echo "merged" ;;
   "api --method POST repos/octo/app/pulls/12/comments/"*"/replies"*) echo '{"id":202}' ;;
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
   "api graphql --paginate -f query="*"-f id=PR_node1 --jq .data.node.files.nodes[]") cat "$fx/viewed.ndjson" ;;

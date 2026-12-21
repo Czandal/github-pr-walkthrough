@@ -129,6 +129,9 @@ local SUBCOMMANDS = {
   review = function()
     require("pr-walkthrough.ui.review").action("review")
   end,
+  merge = function()
+    require("pr-walkthrough.ui.review").action("merge")
+  end,
   checkout = function()
     require("pr-walkthrough.ui.review").checkout()
   end,
