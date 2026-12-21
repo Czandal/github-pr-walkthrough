@@ -701,6 +701,49 @@ function actions.review(v)
   end)
 end
 
+function actions.merge(v)
+  if not ready(v) then
+    return
+  end
+  local state = v.data and v.data.state or "OPEN"
+  if state ~= "OPEN" then
+    return util.warn(("%s#%d is %s, not open"):format(v.repo, v.number, state:lower()))
+  end
+  if v.data and v.data.isDraft then
+    return util.warn(("%s#%d is a draft; mark it ready for review first"):format(v.repo, v.number))
+  end
+  local methods = { "squash", "merge", "rebase" }
+  vim.ui.select(methods, {
+    prompt = ("Merge %s#%d"):format(v.repo, v.number),
+    format_item = function(item)
+      return gh.MERGE_METHODS[item].label
+    end,
+  }, function(method)
+    if not method then
+      return
+    end
+    local msg = ("%s %s#%d (%s into %s)?\nDelete the source branch %s afterwards?"):format(
+      gh.MERGE_METHODS[method].label,
+      v.repo,
+      v.number,
+      v.pr.head,
+      v.pr.base,
+      v.pr.head
+    )
+    local answer = vim.fn.confirm(msg, "&Merge and delete branch\nMerge and &keep branch\n&Cancel", 3)
+    if answer ~= 1 and answer ~= 2 then
+      return
+    end
+    gh.merge(v.repo, v.number, method, { delete_branch = answer == 1, head_sha = v.pr.head_sha }, function(err)
+      if err then
+        return util.error("Merge failed: " .. err)
+      end
+      util.notify(("Merged %s#%d (%s)%s"):format(v.repo, v.number, method, answer == 1 and ", branch deleted" or ""))
+      load(v)
+    end)
+  end)
+end
+
 function actions.overview(v)
   if not ready(v) then
     return
@@ -884,6 +927,7 @@ local function show_help()
     { "side_by_side", "Side-by-side diff of the file" },
     { "comment", "Comment on the line or selection" },
     { "review", "Approve, comment or request changes" },
+    { "merge", "Merge: squash, merge commit or rebase" },
     { "overview", "Description and conversation" },
     { "browser", "Open in the browser" },
     { "refresh", "Reload the pull request" },

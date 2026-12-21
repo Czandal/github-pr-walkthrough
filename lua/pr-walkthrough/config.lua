@@ -119,6 +119,7 @@ M.defaults = {
       side_by_side = "gd",
       comment = "c",
       review = "R",
+      merge = "M",
       overview = "o",
       browser = "gx",
       refresh = "r",

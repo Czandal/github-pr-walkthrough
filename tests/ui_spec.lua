@@ -267,6 +267,47 @@ describe("pull request view", function()
     close_all_tabs()
   end)
 
+  it("merges with the chosen method and asks about the source branch", function()
+    local v = open_pr()
+    local select, confirm = vim.ui.select, vim.fn.confirm
+    local method, answer = "rebase", 1
+    vim.ui.select = function(items, _, cb)
+      truthy(has(items, method))
+      cb(method)
+    end
+    vim.fn.confirm = function()
+      return answer
+    end
+    reset_log()
+    review.action("merge")
+    wait_for(function()
+      return #calls("gh\tpr\tmerge") > 0
+    end, "merge call")
+    local call = calls("gh\tpr\tmerge")[1]
+    truthy(has(call.args, "--rebase"))
+    truthy(has(call.args, "--delete-branch"))
+    truthy(has(call.args, "--match-head-commit"))
+
+    method, answer = "squash", 2
+    reset_log()
+    review.action("merge")
+    wait_for(function()
+      return #calls("gh\tpr\tmerge") > 0
+    end, "second merge call")
+    call = calls("gh\tpr\tmerge")[1]
+    truthy(has(call.args, "--squash"))
+    truthy(not has(call.args, "--delete-branch"), "keeping the branch must not delete it")
+
+    answer = 3
+    reset_log()
+    review.action("merge")
+    vim.wait(200)
+    eq(0, #calls("gh\tpr\tmerge"), "a cancelled merge must not run")
+    vim.ui.select, vim.fn.confirm = select, confirm
+    eq(true, v.pr ~= nil)
+    close_all_tabs()
+  end)
+
   it("opens a file side by side against the merge base", function()
     local v = open_pr()
     vim.api.nvim_win_set_cursor(0, { 1, 0 })

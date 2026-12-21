@@ -25,6 +25,7 @@ case "$*" in
   "pr diff 12 -R octo/app"*) cat "$fx/pr.diff" ;;
   "api --paginate repos/octo/app/pulls/12/comments"*) cat "$fx/comments.ndjson" ;;
   "pr review 12 -R octo/app"*) echo "reviewed" ;;
+  "pr merge 12 -R octo/app"*) echo "merged" ;;
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
   "api repos/octo/app/compare/"*) echo "cccccccccccccccccccccccccccccccccccccccc" ;;
   "api -H Accept: application/vnd.github.raw repos/octo/app/contents/"*) printf 'line one\nline two\n' ;;

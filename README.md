@@ -53,6 +53,7 @@ Any other plugin manager works the same way: put the repository on the runtime p
 | `:PRWalkthrough chat` / `flush` | Toggle the AI chat / forget the conversation |
 | `:[range]PRWalkthrough comment` | Comment on a line or range of the diff |
 | `:PRWalkthrough review` | Approve, comment or request changes |
+| `:PRWalkthrough merge` | Merge the pull request: squash, merge commit or rebase, then choose whether to delete the source branch |
 | `:PRWalkthrough checkout` | Check the pull request out in its local clone (asks first) |
 | `:PRWalkthrough refresh` | Reload the current pull request or the list |
 
@@ -76,6 +77,7 @@ window shows the diff.
 | `gd` | Side-by-side diff of the file against the merge base |
 | `c` | Comment on the line, or on the visual selection |
 | `R` | Submit a review: approve, comment or request changes |
+| `M` | Merge: pick squash, merge commit or rebase, then say whether to delete the source branch |
 | `o` | Description and conversation |
 | `gx` | Open in the browser |
 | `r` | Reload |

@@ -50,6 +50,8 @@ Run |:checkhealth| `pr-walkthrough` to check them.
 :[range]PRWalkthrough comment
                             Comment on a line or range of the diff.
 :PRWalkthrough review       Approve, comment or request changes.
+:PRWalkthrough merge        Merge (squash, merge commit or rebase) after asking
+                            whether to delete the source branch.
 :PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
                             asking.
 :PRWalkthrough refresh      Reload the pull request, or the list.
@@ -75,6 +77,7 @@ Pull request view (files panel and diff) ~
   gd          side-by-side diff against the merge base
   c           comment on the line or visual selection
   R           submit a review
+  M           merge the pull request
   o           description and conversation
   gx          open in the browser
   r           reload
