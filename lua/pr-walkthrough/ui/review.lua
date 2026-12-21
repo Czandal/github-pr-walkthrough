@@ -24,6 +24,9 @@ local NS_FILES = vim.api.nvim_create_namespace("pr-walkthrough-files")
 ---@field pr PrwPr|nil
 ---@field files PrwFile[]
 ---@field comments table[]
+---@field threads table<integer, PrwThreadState> review thread states by the id of each thread's first comment
+---@field threads_err string|nil why the thread states could not be loaded
+---@field resolving table<integer, boolean>|nil first comment ids of threads being resolved or unresolved
 ---@field rendered PrwRendered|nil
 ---@field viewed table<string, boolean>
 ---@field file_rows table<integer, integer> files panel line -> file index
@@ -210,6 +213,7 @@ local function draw_diff(v, reopen)
   end
   local r = render.render(v.files, {
     comments = config.options.ui.show_comments and v.comments or nil,
+    threads = v.threads,
     pending = v.drafts,
     head = v.pr and v.pr.head_sha,
     viewed = v.viewed,
@@ -808,6 +812,143 @@ function actions.comment(v)
   comment(v, nil)
 end
 
+-- Review threads ----------------------------------------------------------------
+
+local function thread_where(root)
+  if root.subject_type == "file" or root.line == nil then
+    return root.path or "?"
+  end
+  return ("%s:%d"):format(root.path or "?", root.line)
+end
+
+local function thread_label(v, thread)
+  local root = thread[1]
+  local first = vim.split(vim.trim(root.body or ""), "\r?\n")[1] or ""
+  local state = v.threads and v.threads[root.id]
+  return ("@%s: %s · %d comment%s%s"):format(
+    root.user and root.user.login or "?",
+    (util.fit(first, 50):gsub("%s+$", "")),
+    #thread,
+    #thread == 1 and "" or "s",
+    state and state.resolved and " · resolved" or ""
+  )
+end
+
+--- The thread's comments as read-only context above the editor, newest last.
+local function thread_context(thread)
+  local lines = {}
+  for _, c in ipairs(thread) do
+    lines[#lines + 1] = ("@%s · %s"):format(c.user and c.user.login or "?", util.age(c.created_at))
+    for _, l in ipairs(vim.split(vim.trim(c.body or ""), "\r?\n")) do
+      lines[#lines + 1] = "  " .. l
+    end
+  end
+  return lines
+end
+
+--- Call cb with the review thread under the cursor, asking which one when the line has several.
+---@param v PrwView
+---@param prompt string
+---@param cb fun(thread: table[])
+local function with_thread(v, prompt, cb)
+  if not ready(v) then
+    return
+  end
+  if not config.options.ui.show_comments then
+    return util.warn("Review comments are hidden (ui.show_comments = false)")
+  end
+  if vim.api.nvim_get_current_buf() ~= v.diff_buf then
+    return util.warn("Put the cursor in the diff, on a line with review comments under it")
+  end
+  local lnum = vim.api.nvim_win_get_cursor(0)[1]
+  local threads = v.rendered and v.rendered.threads[lnum]
+  if not threads or #threads == 0 then
+    return util.warn("No review thread on this line; put the cursor on a line with comments under it")
+  end
+  if #threads == 1 then
+    return cb(threads[1])
+  end
+  vim.ui.select(threads, {
+    prompt = prompt,
+    format_item = function(thread)
+      return thread_label(v, thread)
+    end,
+  }, function(choice)
+    if choice then
+      cb(choice)
+    end
+  end)
+end
+
+function actions.reply(v)
+  with_thread(v, "Reply to which thread?", function(thread)
+    local root = thread[1]
+    local state = v.threads and v.threads[root.id]
+    if state and not state.can_reply then
+      return util.warn("You cannot reply to this thread (it may be locked)")
+    end
+    local where = thread_where(root)
+    float.input({
+      title = ("Reply to @%s on %s"):format(root.user and root.user.login or "?", where),
+      context = thread_context(thread),
+      -- Comments are prose; the latest ones, which the reply answers, matter most.
+      context_wrap = true,
+      context_tail = true,
+      on_submit = function(text, reopen)
+        if text == "" then
+          return util.warn("Empty reply not posted")
+        end
+        gh.reply(v.repo, v.number, root.id, text, function(err)
+          if err then
+            return reopen("Reply not posted: " .. err)
+          end
+          util.notify("Reply posted on " .. where)
+          load(v)
+        end)
+      end,
+    })
+  end)
+end
+
+function actions.resolve(v)
+  with_thread(v, "Resolve or unresolve which thread?", function(thread)
+    local root = thread[1]
+    local state = v.threads and v.threads[root.id]
+    if not state then
+      if v.threads_err then
+        return util.warn("The state of review threads could not be loaded: " .. v.threads_err)
+      end
+      return util.warn("This thread is not known yet; reload the pull request and try again")
+    end
+    local resolve = not state.resolved
+    local verb = resolve and "resolve" or "unresolve"
+    if (resolve and not state.can_resolve) or (not resolve and not state.can_unresolve) then
+      return util.warn(("You do not have permission to %s this thread"):format(verb))
+    end
+    local where = thread_where(root)
+    v.resolving = v.resolving or {}
+    if v.resolving[root.id] then
+      return util.notify(("The thread on %s is already being updated"):format(where))
+    end
+    v.resolving[root.id] = true
+    gh.set_thread_resolved(state.id, resolve, function(err, new_state)
+      v.resolving[root.id] = nil
+      if err then
+        return util.error(("Could not %s the thread on %s: %s"):format(verb, where, err))
+      end
+      util.notify(("Thread on %s %s"):format(where, new_state.resolved and "resolved" or "unresolved"))
+      -- A load may have finished meanwhile and replaced the table. The permissions change with the
+      -- resolved state (GitHub allows resolving only unresolved threads and vice versa), so take them all.
+      v.threads[root.id] = new_state
+      if v.loading then
+        -- The load in flight may have fetched the old state; a new one supersedes it.
+        return load(v)
+      end
+      draw_diff(v)
+    end)
+  end)
+end
+
 function load(v)
   -- Every load builds into locals and swaps them in at once; a newer load makes older ones stale.
   v.load_gen = (v.load_gen or 0) + 1
@@ -829,7 +970,9 @@ function load(v)
     end
     local repo = gh.repo_from_url(data.url) or v.repo
     local files, raw, comments = {}, "", v.comments
-    local pending = 2
+    local threads, threads_err = v.threads, v.threads_err
+    local show_comments = config.options.ui.show_comments
+    local pending = show_comments and 3 or 1
     local function finish()
       pending = pending - 1
       if pending > 0 or gen ~= v.load_gen then
@@ -841,6 +984,7 @@ function load(v)
       end
       v.loading = false
       v.data, v.files, v.raw_diff, v.comments = data, files, raw, comments
+      v.threads, v.threads_err = threads, threads_err
       local drafts_key = data.url or ("%s#%d"):format(repo, v.number)
       local first_load = v.drafts_key ~= drafts_key
       v.drafts_key = drafts_key
@@ -888,7 +1032,7 @@ function load(v)
       end
       finish()
     end)
-    if config.options.ui.show_comments then
+    if show_comments then
       gh.review_comments(repo, v.number, function(cerr, c)
         if cerr then
           util.warn("Could not load review comments: " .. cerr)
@@ -897,8 +1041,15 @@ function load(v)
         end
         finish()
       end)
-    else
-      finish()
+      gh.review_threads(repo, v.number, function(terr, t)
+        if terr then
+          threads_err = terr
+          util.warn("Could not load the resolved state of review threads: " .. terr)
+        else
+          threads, threads_err = t or {}, nil
+        end
+        finish()
+      end)
     end
   end)
 end
@@ -1290,6 +1441,8 @@ local function show_help()
       config.options.review.comment_mode == "single" and "Comment on the line or selection"
         or "Add a pending comment on the line or selection (sent with the review)",
     },
+    { "reply", "Reply to the review thread on this line (posted at once)" },
+    { "resolve", "Resolve or unresolve the review thread on this line" },
     { "review", "Approve, comment or request changes (sends the pending comments)" },
     { "merge", "Merge: squash, merge commit or rebase" },
     { "overview", "Description and conversation" },

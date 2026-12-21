@@ -173,6 +173,26 @@ describe("gh", function()
     truthy(got and got:find("unknown review event"))
   end)
 
+  it("validates replies and thread changes before calling GitHub", function()
+    local got
+    gh.reply("octo/app", 12, 101, " \n ", function(err)
+      got = err
+    end)
+    eq("reply is empty", got)
+    gh.reply("octo/app", 12, 1.5, "hi", function(err)
+      got = err
+    end)
+    truthy(got and got:find("invalid comment id"))
+    gh.set_thread_resolved("", true, function(err)
+      got = err
+    end)
+    eq("missing review thread id", got)
+    gh.review_threads("not-a-repo", 12, function(err)
+      got = err
+    end)
+    truthy(got and got:find("invalid repository"))
+  end)
+
   it("checks a review with pending comments before sending it", function()
     local got
     local function capture(err)
@@ -219,6 +239,9 @@ describe("gh", function()
       )
     )
     eq("gh: boom (HTTP 500)", gh.api_error(res("", "gh: boom (HTTP 500)")))
+    -- GraphQL answers carry only "errors".
+    eq("Could not resolve to a node", gh.api_error(res('{"errors":[{"message":"Could not resolve to a node"}]}')))
+    eq("boom", gh.api_error(res('{"errors":["boom"]}')))
   end)
 
   it("builds inline comment fields and drops a range of one line", function()
@@ -351,6 +374,34 @@ describe("render", function()
     truthy(found[1][1][1]:find("bob"))
     truthy(found[3][1][1]:find("alice"))
     eq(1, r.outdated[1])
+  end)
+
+  it("indexes threads by row and marks resolved ones", function()
+    local states = { [101] = { id = "T1", resolved = false }, [104] = { id = "T4", resolved = true } }
+    local rr = render.render(files, { comments = comments, threads = states })
+    local row
+    for i, info in ipairs(rr.rows) do
+      if info.dl and info.dl.new == 5 and info.file == 1 then
+        row = i
+      end
+    end
+    eq(2, #rr.threads[row])
+    eq(101, rr.threads[row][1][1].id)
+    eq(102, rr.threads[row][1][2].id)
+    eq(104, rr.threads[row][2][1].id)
+    local heads = {}
+    for _, m in ipairs(rr.marks) do
+      if m.row == row - 1 and m.opts.virt_lines then
+        for _, vl in ipairs(m.opts.virt_lines) do
+          if vl[1][2] == "PrwCommentAuthor" then
+            heads[#heads + 1] = vl
+          end
+        end
+      end
+    end
+    eq(3, #heads)
+    eq(1, #heads[1], "open thread has no resolved mark")
+    eq(" · ✓ resolved", heads[3][2][1])
   end)
 
   it("marks viewed files", function()

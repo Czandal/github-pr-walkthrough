@@ -120,6 +120,12 @@ local SUBCOMMANDS = {
   comment = function(_, range)
     require("pr-walkthrough.ui.review").action("comment", range)
   end,
+  reply = function()
+    require("pr-walkthrough.ui.review").action("reply")
+  end,
+  resolve = function()
+    require("pr-walkthrough.ui.review").action("resolve")
+  end,
   review = function()
     require("pr-walkthrough.ui.review").action("review")
   end,

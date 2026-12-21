@@ -4,6 +4,24 @@ local util = require("pr-walkthrough.util")
 
 local M = {}
 
+--- Lines of context shown above the editor at most.
+local MAX_CONTEXT = 12
+
+local function wrap_context(lines, width)
+  local out = {}
+  for _, l in ipairs(lines) do
+    local indent = l:match("^%s*")
+    local parts = util.wrap(l, math.max(10, width - #indent))
+    if #parts == 0 then
+      out[#out + 1] = ""
+    end
+    for _, p in ipairs(parts) do
+      out[#out + 1] = indent .. p
+    end
+  end
+  return out
+end
+
 local function geometry(width_ratio, height_ratio, min_w, min_h)
   local cols, rows = vim.o.columns, vim.o.lines - vim.o.cmdheight - 2
   local width = math.min(cols - 4, math.max(min_w, math.floor(cols * width_ratio)))
@@ -22,6 +40,8 @@ end
 ---@class PrwInputOpts
 ---@field title string
 ---@field context string[]|nil read-only lines shown above the editor (e.g. the code being asked about)
+---@field context_wrap boolean|nil wrap context lines at the window width, keeping their indent (for prose)
+---@field context_tail boolean|nil when the context is too long, show its last lines instead of its first
 ---@field initial string|nil
 ---@field on_submit fun(text: string, reopen: fun(message: string|nil))
 --- reopen() shows the editor again with the submitted text, e.g. after the post failed.
@@ -55,9 +75,16 @@ function M.input(opts)
   local ctx_win
   if opts.context and #opts.context > 0 then
     -- Show the context in a second float right above the editor.
-    local ctx_lines = vim.list_slice(opts.context, 1, 12)
-    if #opts.context > 12 then
-      ctx_lines[#ctx_lines + 1] = ("… %d more lines"):format(#opts.context - 12)
+    local src = opts.context_wrap and wrap_context(opts.context, win_opts.width) or opts.context
+    local ctx_lines
+    if #src <= MAX_CONTEXT then
+      ctx_lines = src
+    elseif opts.context_tail then
+      ctx_lines = vim.list_slice(src, #src - MAX_CONTEXT + 1)
+      table.insert(ctx_lines, 1, ("… %d earlier lines"):format(#src - MAX_CONTEXT))
+    else
+      ctx_lines = vim.list_slice(src, 1, MAX_CONTEXT)
+      ctx_lines[#ctx_lines + 1] = ("… %d more lines"):format(#src - MAX_CONTEXT)
     end
     local ctx_buf = util.scratch(nil, "diff")
     util.set_lines(ctx_buf, ctx_lines)
