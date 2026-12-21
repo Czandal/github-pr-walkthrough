@@ -6,7 +6,8 @@ Review GitHub pull requests in Neovim with an AI assistant at hand.
   repositories.
 - **A diff that reads like GitHub's "Files changed" tab**: every file in one buffer, line numbers for both sides,
   syntax highlighting, review comments shown under the lines they belong to, files you can fold and mark as viewed.
-- **Review without leaving the editor**: comment on a line or a range, then approve, comment or request changes.
+- **Review without leaving the editor**: comment on a line or a range, reply to review threads and resolve them,
+  then approve, comment or request changes.
 - **An assistant that knows the pull request**: ask Claude Code about any piece of the diff, or use the built-in
   skills (explain, look for bugs, explain every file). Every pull request has one conversation; the diff is sent once
   and follow-up questions reuse it. Flush it to start over.
@@ -52,6 +53,8 @@ Any other plugin manager works the same way: put the repository on the runtime p
 | `:[range]PRWalkthrough skill [name]` | Run any skill, or pick one |
 | `:PRWalkthrough chat` / `flush` | Toggle the AI chat / forget the conversation |
 | `:[range]PRWalkthrough comment` | Comment on a line or range of the diff |
+| `:PRWalkthrough reply` | Reply to the review thread on the line under the cursor |
+| `:PRWalkthrough resolve` | Resolve the review thread on the line under the cursor, or unresolve it |
 | `:PRWalkthrough review` | Approve, comment or request changes |
 | `:PRWalkthrough checkout` | Check the pull request out in its local clone (asks first) |
 | `:PRWalkthrough refresh` | Reload the current pull request or the list |
@@ -75,6 +78,8 @@ window shows the diff.
 | `gf` | Open the file at this line in the local clone (or fetch it from GitHub) |
 | `gd` | Side-by-side diff of the file against the merge base |
 | `c` | Comment on the line, or on the visual selection |
+| `C` | Reply to the review thread shown under the line |
+| `gr` | Resolve the review thread shown under the line, or unresolve it if it is resolved |
 | `R` | Submit a review: approve, comment or request changes |
 | `o` | Description and conversation |
 | `gx` | Open in the browser |
@@ -93,7 +98,12 @@ The AI keys work in visual mode on a selection too. A question asked while an an
 and sent when that answer is done. In the chat window: `i` asks a follow-up, `<C-c>` cancels the
 answer, `X` flushes the session, `q` closes the chat.
 
-Messages (comments, reviews, questions) are written in a floating editor: `<C-s>` (or `<CR>` in normal mode) submits,
+Review threads are shown under the line they belong to (a file-level thread under the file header); resolved ones
+are marked `✓ resolved`. `C` and `gr` act on the thread under the cursor line and ask which one when the line has
+several. Replying shows the thread above the editor; outdated threads, which are not shown in the diff, are answered
+on GitHub.
+
+Messages (comments, replies, reviews, questions) are written in a floating editor: `<C-s>` (or `<CR>` in normal mode) submits,
 `q` or `<Esc>` in normal mode cancels (it asks first when the draft is not empty). If posting fails, the editor
 opens again with your text.
 
@@ -212,6 +222,5 @@ make lint   # luacheck and stylua --check
 ## Trade-offs
 
 - Inline comments are posted one by one (each one notifies the author), not batched into a pending review.
-  Replying to and resolving threads is done on GitHub.
 - "Viewed" marks are kept for the Neovim session only and are not synced to GitHub.
 - Syntax highlighting parses each hunk as a fragment, so constructs cut by a hunk boundary can be coloured imperfectly.

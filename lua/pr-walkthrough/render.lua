@@ -20,6 +20,7 @@ M.STATUS_ICON = { added = "A", deleted = "D", modified = "M", renamed = "R" }
 ---@field hunk_rows integer[] 1-based header line of every hunk, ascending
 ---@field marks PrwMark[]
 ---@field outdated table<integer, integer> file index -> outdated comment count
+---@field threads table<integer, table[]> 1-based buffer line -> review threads shown under it
 
 local function digits(n)
   return #tostring(math.max(n, 1))
@@ -79,7 +80,7 @@ function M.index_comments(comments)
   return index, outdated, file_level
 end
 
-local function comment_virt_lines(threads, age)
+local function comment_virt_lines(threads, age, states)
   local out = {}
   for _, thread in ipairs(threads) do
     for i, c in ipairs(thread) do
@@ -89,7 +90,12 @@ local function comment_virt_lines(threads, age)
         who,
         age and (" · " .. age(c.created_at)) or ""
       )
-      out[#out + 1] = { { head, "PrwCommentAuthor" } }
+      local state = i == 1 and states and states[c.id]
+      if state and state.resolved then
+        out[#out + 1] = { { head, "PrwCommentAuthor" }, { " · ✓ resolved", "PrwViewed" } }
+      else
+        out[#out + 1] = { { head, "PrwCommentAuthor" } }
+      end
       for _, l in ipairs(vim.split(c.body or "", "\r?\n")) do
         out[#out + 1] = { { "▍    " .. l, "PrwComment" } }
       end
@@ -99,7 +105,13 @@ local function comment_virt_lines(threads, age)
 end
 
 ---@param files PrwFile[]
----@param opts {comments: table[]|nil, viewed: table<string, boolean>|nil, age: fun(iso: string): string|nil}|nil
+---@class PrwRenderOpts
+---@field comments table[]|nil
+---@field threads table<integer, PrwThreadState>|nil review thread states by first comment id
+---@field viewed table<string, boolean>|nil
+---@field age fun(iso: string): string|nil
+
+---@param opts PrwRenderOpts|nil
 ---@return PrwRendered
 function M.render(files, opts)
   opts = opts or {}
@@ -115,7 +127,7 @@ function M.render(files, opts)
   local w = digits(max_line)
   local blank_gutter = string.rep(" ", w * 2 + 1) .. " │"
 
-  local r = { lines = {}, rows = {}, file_rows = {}, hunk_rows = {}, marks = {}, outdated = {} }
+  local r = { lines = {}, rows = {}, file_rows = {}, hunk_rows = {}, marks = {}, outdated = {}, threads = {} }
   local function add(text, info)
     r.lines[#r.lines + 1] = text
     r.rows[#r.rows + 1] = info
@@ -142,7 +154,8 @@ function M.render(files, opts)
     end
     mark(row, { line_hl_group = "PrwFileHeader", virt_text = stats, virt_text_pos = "eol" })
     if file_threads[f.path] then
-      mark(row, { virt_lines = comment_virt_lines(file_threads[f.path], opts.age) })
+      r.threads[row] = file_threads[f.path]
+      mark(row, { virt_lines = comment_virt_lines(file_threads[f.path], opts.age, opts.threads) })
     end
 
     if f.binary then
@@ -185,7 +198,8 @@ function M.render(files, opts)
           t = threads[table.concat({ f.path, "LEFT", tostring(dl.old) }, "\0")]
         end
         if t then
-          mark(lrow, { virt_lines = comment_virt_lines(t, opts.age) })
+          r.threads[lrow] = t
+          mark(lrow, { virt_lines = comment_virt_lines(t, opts.age, opts.threads) })
         end
       end
     end

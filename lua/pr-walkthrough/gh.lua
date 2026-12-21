@@ -217,6 +217,41 @@ function M.diff(repo, number, cb)
   end)
 end
 
+--- Decode one JSON value per output line, skipping lines that are not objects.
+---@param stdout string
+---@return table[]
+local function decode_lines(stdout)
+  local items = {}
+  for line in stdout:gmatch("[^\n]+") do
+    local item = util.json_decode(line)
+    if type(item) == "table" then
+      items[#items + 1] = item
+    end
+  end
+  return items
+end
+
+--- Error message of a failed API call: the message GitHub returned, else gh's first error line.
+---@param res PrwSystemResult
+---@return string
+local function api_error(res)
+  local data = util.json_decode(res.stdout)
+  if type(data) == "table" then
+    -- REST puts the reason in errors[1].message under a generic message; GraphQL only has errors.
+    local first = type(data.errors) == "table" and data.errors[1]
+    local detail = type(first) == "string" and first
+      or type(first) == "table" and type(first.message) == "string" and first.message
+      or nil
+    if type(data.message) == "string" then
+      return detail and (data.message .. ": " .. detail) or data.message
+    end
+    if detail then
+      return detail
+    end
+  end
+  return util.first_error_line(res.stderr)
+end
+
 --- GET a paginated list endpoint; every array element is decoded.
 ---@param endpoint string
 ---@param cb fun(err: string|nil, items: table[]|nil)
@@ -225,14 +260,7 @@ function M.api_lines(endpoint, cb)
     if res.code ~= 0 then
       return cb(util.first_error_line(res.stderr), nil)
     end
-    local items = {}
-    for line in res.stdout:gmatch("[^\n]+") do
-      local item = util.json_decode(line)
-      if type(item) == "table" then
-        items[#items + 1] = item
-      end
-    end
-    cb(nil, items)
+    cb(nil, decode_lines(res.stdout))
   end)
 end
 
@@ -309,13 +337,142 @@ function M.add_comment(repo, number, commit_id, target, body, cb)
     { stdin = vim.json.encode(payload) },
     function(res)
       if res.code ~= 0 then
-        local data = util.json_decode(res.stdout)
-        local msg = type(data) == "table" and data.message or util.first_error_line(res.stderr)
-        return cb(msg, nil)
+        return cb(api_error(res), nil)
       end
       cb(nil, util.json_decode(res.stdout))
     end
   )
+end
+
+--- Reply to a review comment thread. GitHub only accepts the id of the thread's first comment.
+---@param repo string
+---@param number integer
+---@param comment_id integer id of the thread's first comment
+---@param body string
+---@param cb fun(err: string|nil, comment: table|nil)
+function M.reply(repo, number, comment_id, body, cb)
+  if vim.trim(body) == "" then
+    return cb("reply is empty", nil)
+  end
+  if type(comment_id) ~= "number" or comment_id < 1 or comment_id % 1 ~= 0 then
+    return cb("invalid comment id " .. tostring(comment_id), nil)
+  end
+  M.run({
+    "api",
+    "--method",
+    "POST",
+    ("repos/%s/pulls/%d/comments/%d/replies"):format(repo, number, comment_id),
+    "--input",
+    "-",
+  }, { stdin = vim.json.encode({ body = body }) }, function(res)
+    if res.code ~= 0 then
+      return cb(api_error(res), nil)
+    end
+    cb(nil, util.json_decode(res.stdout))
+  end)
+end
+
+local THREADS_QUERY = [[
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes {
+          id
+          isResolved
+          viewerCanResolve
+          viewerCanUnresolve
+          viewerCanReply
+          comments(first: 1) { nodes { fullDatabaseId } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}]]
+
+local THREADS_JQ = ".data.repository.pullRequest.reviewThreads.nodes[] | "
+  .. "{id, isResolved, viewerCanResolve, viewerCanUnresolve, viewerCanReply, "
+  .. "root: (.comments.nodes[0].fullDatabaseId // empty | tonumber)}"
+
+---@class PrwThreadState
+---@field id string GraphQL node id of the review thread
+---@field resolved boolean
+---@field can_resolve boolean
+---@field can_unresolve boolean
+---@field can_reply boolean
+
+--- Review thread states, keyed by the REST id of each thread's first comment.
+---@param repo string owner/name
+---@param number integer
+---@param cb fun(err: string|nil, threads: table<integer, PrwThreadState>|nil)
+function M.review_threads(repo, number, cb)
+  local owner, name = repo:match("^([^/]+)/([^/]+)$")
+  if not owner then
+    return cb("invalid repository " .. tostring(repo), nil)
+  end
+  M.run(
+    {
+      "api",
+      "graphql",
+      "--paginate",
+      "-f",
+      "query=" .. THREADS_QUERY,
+      "-f",
+      "owner=" .. owner,
+      "-f",
+      "name=" .. name,
+      "-F",
+      "number=" .. tostring(number),
+      "--jq",
+      THREADS_JQ,
+    },
+    nil,
+    function(res)
+      if res.code ~= 0 then
+        return cb(api_error(res), nil)
+      end
+      local threads = {}
+      for _, t in ipairs(decode_lines(res.stdout)) do
+        if type(t.root) == "number" and type(t.id) == "string" then
+          threads[t.root] = {
+            id = t.id,
+            resolved = t.isResolved == true,
+            can_resolve = t.viewerCanResolve == true,
+            can_unresolve = t.viewerCanUnresolve == true,
+            can_reply = t.viewerCanReply == true,
+          }
+        end
+      end
+      cb(nil, threads)
+    end
+  )
+end
+
+--- Resolve or unresolve a review thread.
+---@param thread_id string GraphQL node id
+---@param resolved boolean true resolves, false unresolves
+---@param cb fun(err: string|nil, resolved: boolean|nil) the state GitHub reports afterwards
+function M.set_thread_resolved(thread_id, resolved, cb)
+  if type(thread_id) ~= "string" or thread_id == "" then
+    return cb("missing review thread id", nil)
+  end
+  local field = resolved and "resolveReviewThread" or "unresolveReviewThread"
+  local query = ("mutation($id: ID!) { %s(input: {threadId: $id}) { thread { id isResolved } } }"):format(field)
+  M.run({ "api", "graphql", "-f", "query=" .. query, "-f", "id=" .. thread_id }, nil, function(res)
+    if res.code ~= 0 then
+      return cb(api_error(res), nil)
+    end
+    local data = util.json_decode(res.stdout)
+    local thread = type(data) == "table"
+      and type(data.data) == "table"
+      and type(data.data[field]) == "table"
+      and data.data[field].thread
+    if type(thread) ~= "table" or type(thread.isResolved) ~= "boolean" then
+      return cb("unexpected response from GitHub", nil)
+    end
+    cb(nil, thread.isResolved)
+  end)
 end
 
 --- Merge base of the pull request, which GitHub diffs the head against.

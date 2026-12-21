@@ -16,8 +16,8 @@ CONTENTS                                              *pr-walkthrough-contents*
 
 pr-walkthrough lists the open pull requests you created, are assigned to or
 are asked to review, shows their diff like GitHub's "Files changed" tab, lets
-you comment and submit reviews, and lets you ask Claude Code about any part of
-the change. Local clones of the repositories are found automatically, so files
+you comment, reply to and resolve review threads and submit reviews, and lets
+you ask Claude Code about any part of the change. Local clones of the repositories are found automatically, so files
 open in your clone and the assistant can read the surrounding code.
 
 ==============================================================================
@@ -49,6 +49,10 @@ Run |:checkhealth| `pr-walkthrough` to check them.
 :PRWalkthrough flush        Forget the conversation of the pull request.
 :[range]PRWalkthrough comment
                             Comment on a line or range of the diff.
+:PRWalkthrough reply        Reply to the review thread on the line under
+                            the cursor.
+:PRWalkthrough resolve      Resolve the review thread on the line under the
+                            cursor, or unresolve it when it is resolved.
 :PRWalkthrough review       Approve, comment or request changes.
 :PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
                             asking.
@@ -74,6 +78,8 @@ Pull request view (files panel and diff) ~
               from GitHub when there is no clone
   gd          side-by-side diff against the merge base
   c           comment on the line or visual selection
+  C           reply to the review thread under the line
+  gr          resolve the review thread under the line, or unresolve it
   R           submit a review
   o           description and conversation
   gx          open in the browser
