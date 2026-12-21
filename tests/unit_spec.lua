@@ -7,6 +7,7 @@ local render = require("pr-walkthrough.render")
 local prompts = require("pr-walkthrough.ai.prompts")
 local claude = require("pr-walkthrough.ai.claude")
 local repos = require("pr-walkthrough.repos")
+local drafts = require("pr-walkthrough.drafts")
 
 local function fixture(name)
   return util.read_file(root .. "/tests/fixtures/" .. name)
@@ -43,6 +44,9 @@ describe("config", function()
     truthy(not pcall(config.setup, { list_limit = 0 }))
     truthy(not pcall(config.setup, { ai = { skills = { x = { prompt = "p", scope = "weird" } } } }))
     truthy(not pcall(config.setup, { ai = { skills = { x = { scope = "pr" } } } }))
+    truthy(not pcall(config.setup, { review = { comment_mode = "batch" } }))
+    eq("single", config.setup({ review = { comment_mode = "single" } }).review.comment_mode)
+    eq("pending", config.setup({}).review.comment_mode)
     config.setup({})
   end)
 end)
@@ -168,6 +172,147 @@ describe("gh", function()
     end)
     truthy(got and got:find("unknown review event"))
   end)
+
+  it("checks a review with pending comments before sending it", function()
+    local got
+    local function capture(err)
+      got = err
+    end
+    local one = { { path = "a", line = 1, side = "RIGHT", body = "x" } }
+    gh.submit_review("octo/app", 12, "sha", "request_changes", " ", one, capture)
+    truthy(got and got:find("needs a message"), got)
+    gh.submit_review("octo/app", 12, "sha", "comment", "", {}, capture)
+    truthy(got and got:find("needs a message"), got)
+    gh.submit_review("octo/app", 12, "sha", "merge", "x", one, capture)
+    truthy(got and got:find("unknown review event"), got)
+    gh.submit_review(
+      "octo/app",
+      12,
+      "sha",
+      "comment",
+      "",
+      { { path = "a", line = 1, side = "RIGHT", body = " " } },
+      capture
+    )
+    truthy(got and got:find("empty"), got)
+  end)
+
+  it("explains why GitHub refused a request", function()
+    local function res(stdout, stderr)
+      return { code = 1, stdout = stdout, stderr = stderr or "" }
+    end
+    eq(
+      "Unprocessable Entity: User can only have one pending review per pull request; Line could not be resolved",
+      gh.api_error(res(vim.json.encode({
+        message = "Unprocessable Entity",
+        errors = {
+          "User can only have one pending review per pull request",
+          { message = "Line could not be resolved" },
+        },
+      })))
+    )
+    eq("Not Found", gh.api_error(res('{"message":"Not Found"}')))
+    eq(
+      "Validation Failed: pull_request_review_thread.line invalid",
+      gh.api_error(
+        res('{"message":"Validation Failed","errors":[{"field":"pull_request_review_thread.line","code":"invalid"}]}')
+      )
+    )
+    eq("gh: boom (HTTP 500)", gh.api_error(res("", "gh: boom (HTTP 500)")))
+  end)
+
+  it("builds inline comment fields and drops a range of one line", function()
+    eq(
+      { body = "b", path = "p", line = 4, side = "RIGHT", start_line = 2, start_side = "LEFT" },
+      gh.comment_fields({ path = "p", line = 4, side = "RIGHT", start_line = 2, start_side = "LEFT" }, "b")
+    )
+    eq(
+      { body = "b", path = "p", line = 4, side = "RIGHT" },
+      gh.comment_fields({ path = "p", line = 4, side = "RIGHT", start_line = 4, start_side = "RIGHT" }, "b")
+    )
+  end)
+end)
+
+describe("drafts", function()
+  local key = "https://github.com/octo/drafts/pull/1"
+
+  it("saves, loads and removes the drafts of a pull request", function()
+    local d = drafts.new({ path = "src/app.lua", line = 5, side = "RIGHT" }, "Body", "sha1")
+    local r =
+      drafts.new({ path = "src/app.lua", line = 4, side = "RIGHT", start_line = 3, start_side = "LEFT" }, "R", "sha1")
+    truthy(drafts.save(key, { d, r }))
+    local back = drafts.load(key)
+    eq(2, #back)
+    eq(
+      { d.id, "src/app.lua", 5, "RIGHT", "Body", "sha1" },
+      { back[1].id, back[1].path, back[1].line, back[1].side, back[1].body, back[1].commit_id }
+    )
+    eq({ 3, "LEFT" }, { back[2].start_line, back[2].start_side })
+    eq({}, drafts.load("https://github.com/octo/drafts/pull/2"))
+    truthy(drafts.save(key, {}))
+    eq({}, drafts.load(key))
+  end)
+
+  it("drops entries that are not valid drafts", function()
+    local good = drafts.new({ path = "a", line = 1, side = "LEFT" }, "ok", "sha")
+    eq(true, drafts.valid(good))
+    for _, bad in ipairs({
+      vim.tbl_extend("force", good, { side = "MIDDLE" }),
+      vim.tbl_extend("force", good, { line = 0 }),
+      vim.tbl_extend("force", good, { line = 1.5 }),
+      vim.tbl_extend("force", good, { body = "  " }),
+      vim.tbl_extend("force", good, { path = "" }),
+      vim.tbl_extend("force", good, { start_line = 1 }),
+      vim.tbl_extend("force", good, { commit_id = 5 }),
+      "text",
+    }) do
+      eq(false, drafts.valid(bad), vim.inspect(bad))
+    end
+    truthy(drafts.save(key, { good, { id = "x" } }))
+    eq(1, #drafts.load(key))
+    drafts.save(key, {})
+  end)
+
+  it("remembers the text of the commented lines and follows pushes that did not change them", function()
+    local files = parsed_fixture()
+    eq("  return x + step", render.line_text(files, "src/app.lua", "RIGHT", 5))
+    eq("  return x + 1", render.line_text(files, "src/app.lua", "LEFT", 4))
+    eq("", render.line_text(files, "src/app.lua", "LEFT", 2))
+    eq(nil, render.line_text(files, "src/app.lua", "RIGHT", 99))
+    local d = drafts.new(
+      { path = "src/app.lua", line = 5, side = "RIGHT", start_line = 4, start_side = "LEFT" },
+      "b",
+      "old",
+      files
+    )
+    eq({ "  return x + step", "  return x + 1" }, { d.line_text, d.start_text })
+    local changed = vim.deepcopy(d)
+    changed.id, changed.line_text = "changed", "  return x - step"
+    local bare = drafts.new({ path = "src/app.lua", line = 5, side = "RIGHT" }, "b", "old")
+    local current = drafts.new({ path = "src/app.lua", line = 5, side = "RIGHT" }, "b", "head", files)
+    local list = { d, changed, bare, current }
+    eq({}, drafts.reanchor(vim.deepcopy(list), "", files), "no head, no move")
+    -- A range whose ends now sit in different hunks is not moved.
+    local split = drafts.new({ path = "src/app.lua", line = 21, side = "RIGHT" }, "b", "old", files)
+    split.start_line, split.start_side, split.start_text = 5, "RIGHT", "  return x + step"
+    eq({}, drafts.reanchor({ split }, "head", files))
+    eq({ [d.id] = true }, drafts.reanchor(list, "head", files))
+    eq(
+      { "head", "old", "old", "head" },
+      vim.tbl_map(function(x)
+        return x.commit_id
+      end, list)
+    )
+  end)
+
+  it("describes where a comment goes", function()
+    eq("a.lua:4", drafts.where({ path = "a.lua", line = 4, side = "RIGHT" }))
+    eq("a.lua:2-4", drafts.where({ path = "a.lua", line = 4, side = "RIGHT", start_line = 2, start_side = "RIGHT" }))
+    eq(
+      "a.lua:old 2-new 4",
+      drafts.where({ path = "a.lua", line = 4, side = "RIGHT", start_line = 2, start_side = "LEFT" })
+    )
+  end)
 end)
 
 describe("render", function()
@@ -251,6 +396,64 @@ describe("render", function()
     truthy(why:find("one hunk"))
     t = render.comment_target(r, files, r.file_rows[1], r.file_rows[1])
     eq(nil, t)
+  end)
+
+  it("shows pending comments below their line and flags those written on another commit", function()
+    local pending = {
+      { id = "1", path = "src/app.lua", line = 5, side = "RIGHT", body = "Guard\nnegatives", commit_id = "head" },
+      { id = "2", path = "src/app.lua", line = 2, side = "LEFT", body = "On context", commit_id = "old" },
+      {
+        id = "3",
+        path = "src/app.lua",
+        line = 4,
+        side = "RIGHT",
+        start_line = 3,
+        start_side = "LEFT",
+        body = "R",
+        commit_id = "head",
+      },
+    }
+    local pr = render.render(files, { comments = comments, pending = pending, head = "head" })
+    local function virt(row)
+      for _, m in ipairs(pr.marks) do
+        if m.row == row - 1 and m.opts.virt_lines then
+          local out = {}
+          for _, vl in ipairs(m.opts.virt_lines) do
+            out[#out + 1] = vl[1][1]
+          end
+          return out
+        end
+      end
+    end
+    local add_row = pr.file_rows[1] + 8 -- "+  return x + step" (new 5), also has bob's thread
+    local lines = virt(add_row)
+    truthy(lines[1]:find("bob"), "existing thread comes first")
+    eq("▍✎ pending comment", lines[#lines - 2])
+    eq({ "▍    Guard", "▍    negatives" }, { lines[#lines - 1], lines[#lines] })
+    eq(
+      { "1" },
+      vim.tbl_map(function(d)
+        return d.id
+      end, pr.pending_rows[add_row])
+    )
+    -- A base-side comment on a context line shows on that line.
+    local ctx_row = pr.file_rows[1] + 3
+    eq(nil, virt(ctx_row), "a pending comment written on another commit is not drawn")
+    -- A range shows on its last line with the span.
+    local range_row = pr.file_rows[1] + 7 -- "+  step = step or 1" (new 4)
+    eq("▍✎ pending comment · lines old 3–new 4", virt(range_row)[1])
+    -- The file header counts them.
+    local counted = false
+    for _, m in ipairs(pr.marks) do
+      if m.row == pr.file_rows[1] - 1 and m.opts.virt_text then
+        for _, chunk in ipairs(m.opts.virt_text) do
+          counted = counted or chunk[1] == "  · 2 pending"
+        end
+      end
+    end
+    truthy(counted, "pending count missing from the file header")
+    eq(nil, pr.pending_rows[ctx_row])
+    eq({}, r.pending_rows)
   end)
 
   it("finds the hunk around a line", function()

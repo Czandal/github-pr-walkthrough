@@ -2,6 +2,7 @@
 local config = require("pr-walkthrough.config")
 local util = require("pr-walkthrough.util")
 local gh = require("pr-walkthrough.gh")
+local drafts = require("pr-walkthrough.drafts")
 local render = require("pr-walkthrough.render")
 local repos = require("pr-walkthrough.repos")
 local prompts = require("pr-walkthrough.ai.prompts")
@@ -30,9 +31,15 @@ local NS_FILES = vim.api.nvim_create_namespace("pr-walkthrough-files")
 ---@field loading boolean
 ---@field load_gen integer|nil
 ---@field rendered_files PrwFile[]|nil files the current rendering was built from
+---@field drafts PrwDraft[]|nil comments of the pending review, not yet sent to GitHub
+---@field drafts_key string|nil pull request the drafts were loaded for
 
 ---@type table<integer, PrwView> keyed by diff and files buffer
 local views = {}
+
+--- Pull requests (drafts keys) whose review with pending comments is being sent, across all views.
+---@type table<string, boolean>
+local submitting = {}
 
 ---@return PrwView|nil
 function M.current()
@@ -122,6 +129,29 @@ local function draw_files(v)
     util.fit("local: " .. (local_path and vim.fn.fnamemodify(local_path, ":~") or "not found"), width),
     local_path and "PrwMeta" or "PrwInfo"
   )
+  local pending, older = v.drafts and #v.drafts or 0, 0
+  for _, dr in ipairs(v.drafts or {}) do
+    if v.pr and dr.commit_id ~= v.pr.head_sha then
+      older = older + 1
+    end
+  end
+  if pending > 0 then
+    local key = config.options.keymaps.pr.review
+    add(
+      util.fit(
+        ("✎ %d pending comment%s · %s submits"):format(
+          pending,
+          pending == 1 and "" or "s",
+          key or ":PRWalkthrough review"
+        ),
+        width
+      ),
+      "PrwPending"
+    )
+    if older > 0 then
+      add(util.fit(("  %d on an older commit"):format(older), width), "PrwPending")
+    end
+  end
   add("")
   local adds, dels = 0, 0
   for _, f in ipairs(v.files) do
@@ -180,6 +210,8 @@ local function draw_diff(v, reopen)
   end
   local r = render.render(v.files, {
     comments = config.options.ui.show_comments and v.comments or nil,
+    pending = v.drafts,
+    head = v.pr and v.pr.head_sha,
     viewed = v.viewed,
     age = util.age,
   })
@@ -531,39 +563,48 @@ end
 
 local load
 
-local function comment(v, range)
-  if not ready(v) then
-    return
+local function plural(n, word)
+  return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
+end
+
+--- Change the pending comments of a pull request. The file on disk is the source of truth: it is read
+--- again and the change is applied to it, so two views (or two editors) never drop each other's drafts.
+---@param v PrwView
+---@param fn fun(list: PrwDraft[])
+---@return boolean saved
+local function change_drafts(v, fn)
+  local list, ok, err = drafts.update(v.drafts_key, fn)
+  v.drafts = list
+  if not ok then
+    util.warn("Could not save the pending comments: " .. tostring(err))
   end
-  if vim.api.nvim_get_current_buf() ~= v.diff_buf then
-    return util.warn("Comment from the diff window")
+  redraw(v)
+  return ok
+end
+
+local function remove_draft_ids(list, ids)
+  for i = #list, 1, -1 do
+    if ids[list[i].id] then
+      table.remove(list, i)
+    end
   end
-  local first, last
-  if range then
-    first, last = range[1], range[2]
-  else
-    first = vim.api.nvim_win_get_cursor(0)[1]
-    last = first
+end
+
+local function review_hint()
+  local key = config.options.keymaps.pr.review
+  return key and (key .. " submits the review") or ":PRWalkthrough review submits it"
+end
+
+local function busy(v)
+  if submitting[v.drafts_key or ""] then
+    util.warn("A review is being submitted; try again when it is done")
+    return true
   end
-  local target, why = render.comment_target(v.rendered, v.files, first, last)
-  if not target then
-    return util.warn(why or "cannot comment here")
-  end
-  local where = ("%s:%d"):format(target.path, target.line)
-  if target.start_line then
-    local sides = target.start_side ~= target.side
-    where = ("%s:%s%d-%s%d"):format(
-      target.path,
-      sides and (target.start_side == "LEFT" and "old " or "new ") or "",
-      target.start_line,
-      sides and (target.side == "LEFT" and "old " or "new ") or "",
-      target.line
-    )
-  end
-  local ctx = {}
-  for l = first, last do
-    ctx[#ctx + 1] = v.rendered.lines[l]
-  end
+  return false
+end
+
+--- Post a comment on its own, right away.
+local function post_single(v, target, where, ctx)
   -- The line numbers belong to the diff on screen; post them against that commit even after a reload.
   local commit_id = v.pr.head_sha
   float.input({
@@ -583,6 +624,184 @@ local function comment(v, range)
       end)
     end,
   })
+end
+
+--- Add a comment to the pending review.
+local function add_draft(v, target, where, ctx)
+  -- Like a posted comment, a draft refers to the diff on screen when it was written.
+  local commit_id, files = v.pr.head_sha, v.files
+  float.input({
+    title = "Pending comment on " .. where,
+    context = ctx,
+    on_submit = function(text, reopen)
+      if text == "" then
+        return util.warn("Empty comment not added")
+      end
+      local saved = change_drafts(v, function(list)
+        table.insert(list, drafts.new(target, text, commit_id, files))
+      end)
+      if not saved then
+        return reopen()
+      end
+      util.notify(
+        ("Pending comment added on %s (%s; %s)"):format(where, plural(#v.drafts, "pending comment"), review_hint())
+      )
+    end,
+  })
+end
+
+local function delete_draft(v, id)
+  if busy(v) then
+    return
+  end
+  local before = #drafts.load(v.drafts_key)
+  change_drafts(v, function(list)
+    remove_draft_ids(list, { [id] = true })
+  end)
+  if #v.drafts < before then
+    util.notify("Pending comment deleted")
+  end
+end
+
+--- Change the text of a pending comment; an empty text deletes it.
+local function edit_draft(v, draft, ctx)
+  if busy(v) then
+    return
+  end
+  float.input({
+    title = ("Edit pending comment on %s (empty deletes it)"):format(drafts.where(draft)),
+    context = ctx,
+    initial = draft.body,
+    on_submit = function(text, reopen)
+      if submitting[v.drafts_key] then
+        return reopen("A review is being submitted; try again when it is done")
+      end
+      if text == "" then
+        return delete_draft(v, draft.id)
+      end
+      local found = false
+      change_drafts(v, function(list)
+        for _, d in ipairs(list) do
+          if d.id == draft.id then
+            d.body, found = text, true
+          end
+        end
+      end)
+      if not found then
+        -- Submitted or discarded meanwhile: keep the text as a new pending comment rather than losing it.
+        change_drafts(v, function(list)
+          local d = vim.deepcopy(draft)
+          d.id, d.body = util.uuid(), text
+          table.insert(list, d)
+        end)
+        util.warn(
+          "That pending comment was already sent with a review (or discarded); your text is kept as a new pending "
+            .. "comment, which would be posted again: delete it if the posted one is enough"
+        )
+      end
+    end,
+  })
+end
+
+local function snippet(text)
+  local first = vim.split(text, "\n", { plain = true })[1]
+  if vim.fn.strchars(first) > 50 then
+    return vim.fn.strcharpart(first, 0, 49) .. "…"
+  end
+  return first
+end
+
+local function draft_label(v, d)
+  local old = v.pr and d.commit_id ~= v.pr.head_sha and " (older commit)" or ""
+  return ("%s · %s%s"):format(drafts.where(d), snippet(d.body), old)
+end
+
+--- Edit or delete one pending comment.
+local function draft_menu(v, d, ctx)
+  vim.ui.select({ "edit", "delete" }, {
+    prompt = draft_label(v, d),
+    format_item = function(item)
+      return item == "edit" and "Edit" or "Delete"
+    end,
+  }, function(choice)
+    if choice == "edit" then
+      edit_draft(v, d, ctx)
+    elseif choice == "delete" then
+      delete_draft(v, d.id)
+    end
+  end)
+end
+
+--- Every pending comment, including those not on a line of the current diff.
+local function manage_drafts(v)
+  vim.ui.select(v.drafts, {
+    prompt = "Pending comments",
+    format_item = function(d)
+      return draft_label(v, d)
+    end,
+  }, function(d)
+    if d then
+      draft_menu(v, d, nil)
+    end
+  end)
+end
+
+local function comment(v, range)
+  if not ready(v) then
+    return
+  end
+  if vim.api.nvim_get_current_buf() ~= v.diff_buf then
+    return util.warn("Comment from the diff window")
+  end
+  local first, last
+  if range then
+    first, last = range[1], range[2]
+  else
+    first = vim.api.nvim_win_get_cursor(0)[1]
+    last = first
+  end
+  local target, why = render.comment_target(v.rendered, v.files, first, last)
+  if not target then
+    return util.warn(why or "cannot comment here")
+  end
+  local where = drafts.where(target)
+  local ctx = {}
+  for l = first, last do
+    ctx[#ctx + 1] = v.rendered.lines[l]
+  end
+  if config.options.review.comment_mode == "single" then
+    return post_single(v, target, where, ctx)
+  end
+  local existing = not range and v.rendered.pending_rows[first]
+  if not existing or #existing == 0 then
+    return add_draft(v, target, where, ctx)
+  end
+  -- The line already has pending comments: edit or delete one of them, or add another.
+  local items = {}
+  for _, d in ipairs(existing) do
+    items[#items + 1] = { kind = "edit", draft = d }
+    items[#items + 1] = { kind = "delete", draft = d }
+  end
+  items[#items + 1] = { kind = "new" }
+  vim.ui.select(items, {
+    prompt = "Pending comment on " .. where,
+    format_item = function(item)
+      if item.kind == "new" then
+        return "Add another comment"
+      end
+      return ("%s: %s"):format(item.kind == "edit" and "Edit" or "Delete", snippet(item.draft.body))
+    end,
+  }, function(item)
+    if not item then
+      return
+    elseif item.kind == "new" then
+      add_draft(v, target, where, ctx)
+    elseif item.kind == "edit" then
+      edit_draft(v, item.draft, ctx)
+    else
+      delete_draft(v, item.draft.id)
+    end
+  end)
 end
 
 function actions.comment(v)
@@ -622,6 +841,27 @@ function load(v)
       end
       v.loading = false
       v.data, v.files, v.raw_diff, v.comments = data, files, raw, comments
+      local drafts_key = data.url or ("%s#%d"):format(repo, v.number)
+      local first_load = v.drafts_key ~= drafts_key
+      v.drafts_key = drafts_key
+      v.drafts = drafts.load(drafts_key)
+      local head = data.headRefOid or ""
+      for _, d in ipairs(v.drafts) do
+        if d.commit_id ~= head then
+          -- New commits: keep the drafts whose lines did not change on the new head.
+          v.drafts = drafts.update(drafts_key, function(list)
+            drafts.reanchor(list, head, files)
+          end)
+          break
+        end
+      end
+      if first_load then
+        if #v.drafts > 0 then
+          util.notify(
+            ("%s restored from an earlier session; %s"):format(plural(#v.drafts, "pending comment"), review_hint())
+          )
+        end
+      end
       v.pr = {
         key = data.url,
         repo = repo,
@@ -668,36 +908,156 @@ function actions.refresh(v)
   load(v)
 end
 
+--- Submit a review without pending comments.
+local function submit_plain(v, choice)
+  local ev = gh.REVIEW_EVENTS[choice]
+  float.input({
+    title = ("%s %s#%d%s"):format(ev.label, v.repo, v.number, ev.body_required and "" or " (message optional)"),
+    on_submit = function(text, reopen)
+      if ev.body_required and text == "" then
+        return util.warn(ev.label .. " needs a message; review not submitted")
+      end
+      gh.review(v.repo, v.number, choice, text, function(err)
+        if err then
+          return reopen("Review not submitted: " .. err)
+        end
+        util.notify(("Review submitted: %s"):format(ev.label))
+        load(v)
+      end)
+    end,
+  })
+end
+
+--- The pending comments that can go into one review: one review refers to one commit. Those on the head
+--- commit when there are any, else those of the commit of the newest draft.
+---@return PrwDraft[] batch, integer left number of drafts that stay pending
+local function review_batch(v, list)
+  local commit
+  for _, d in ipairs(list) do
+    if d.commit_id == v.pr.head_sha then
+      commit = d.commit_id
+      break
+    end
+  end
+  if not commit then
+    local newest
+    for _, d in ipairs(list) do
+      if not newest or d.created_at >= newest.created_at then
+        newest = d
+      end
+    end
+    commit = newest and newest.commit_id
+  end
+  local batch = vim.tbl_filter(function(d)
+    return d.commit_id == commit
+  end, list)
+  return batch, #list - #batch
+end
+
+--- Submit a review together with the pending comments, in one request.
+local function submit_with_drafts(v, choice)
+  local ev = gh.REVIEW_EVENTS[choice]
+  local batch, left = review_batch(v, v.drafts)
+  if left > 0 then
+    local msg = (
+      "%s written on another commit, on lines that changed since. A review refers to one commit: "
+      .. "send the other %s now and keep %s pending?"
+    ):format(
+      left == 1 and "1 pending comment was" or ("%d pending comments were"):format(left),
+      plural(#batch, "comment"),
+      left == 1 and "that one" or "those"
+    )
+    if vim.fn.confirm(msg, "&Send\n&Cancel", 2) ~= 1 then
+      return
+    end
+  end
+  local needs_body = choice == "request_changes"
+  float.input({
+    title = ("%s %s#%d with %s%s"):format(
+      ev.label,
+      v.repo,
+      v.number,
+      plural(#batch, "pending comment"),
+      needs_body and "" or " (message optional)"
+    ),
+    on_submit = function(text, reopen)
+      if needs_body and text == "" then
+        return util.warn(ev.label .. " needs a message; review not submitted")
+      end
+      local key = v.drafts_key
+      if submitting[key] then
+        return reopen("A review is already being submitted")
+      end
+      -- Send what is on disk now, in case another view changed it while the editor was open.
+      v.drafts = drafts.load(key)
+      local sent = review_batch(v, v.drafts)
+      if #sent ~= #batch then
+        util.notify(("The pending comments changed meanwhile; sending %s"):format(plural(#sent, "comment")))
+      end
+      submitting[key] = true
+      local commit_id = sent[1] and sent[1].commit_id or v.pr.head_sha
+      gh.submit_review(v.repo, v.number, commit_id, choice, text, sent, function(serr)
+        submitting[key] = nil
+        if serr then
+          return reopen("Review not submitted: " .. serr)
+        end
+        local ids = {}
+        for _, d in ipairs(sent) do
+          ids[d.id] = true
+        end
+        change_drafts(v, function(list)
+          remove_draft_ids(list, ids)
+        end)
+        local still = #v.drafts > 0 and (" (%s still pending)"):format(plural(#v.drafts, "comment")) or ""
+        util.notify(("Review submitted: %s with %s%s"):format(ev.label, plural(#sent, "comment"), still))
+        load(v)
+      end)
+    end,
+  })
+end
+
 function actions.review(v)
-  if not ready(v) then
+  if not ready(v) or busy(v) then
     return
   end
+  local pending = v.drafts and #v.drafts or 0
   local choices = { "approve", "comment", "request_changes" }
+  if pending > 0 then
+    vim.list_extend(choices, { "manage", "discard" })
+  end
   vim.ui.select(choices, {
-    prompt = ("Review %s#%d"):format(v.repo, v.number),
+    prompt = pending > 0 and ("Review %s#%d with %s"):format(v.repo, v.number, plural(pending, "pending comment"))
+      or ("Review %s#%d"):format(v.repo, v.number),
     format_item = function(item)
+      if item == "manage" then
+        return "Pending comments…"
+      elseif item == "discard" then
+        return "Discard the pending comments"
+      end
       return gh.REVIEW_EVENTS[item].label
     end,
   }, function(choice)
     if not choice then
       return
-    end
-    local ev = gh.REVIEW_EVENTS[choice]
-    float.input({
-      title = ("%s %s#%d%s"):format(ev.label, v.repo, v.number, ev.body_required and "" or " (message optional)"),
-      on_submit = function(text, reopen)
-        if ev.body_required and text == "" then
-          return util.warn(ev.label .. " needs a message; review not submitted")
+    elseif choice == "manage" then
+      manage_drafts(v)
+    elseif choice == "discard" then
+      local n = #v.drafts
+      if n > 0 and vim.fn.confirm(("Discard %s?"):format(plural(n, "pending comment")), "&Discard\n&Keep", 2) == 1 then
+        local ids = {}
+        for _, d in ipairs(v.drafts) do
+          ids[d.id] = true
         end
-        gh.review(v.repo, v.number, choice, text, function(err)
-          if err then
-            return reopen("Review not submitted: " .. err)
-          end
-          util.notify(("Review submitted: %s"):format(ev.label))
-          load(v)
+        change_drafts(v, function(list)
+          remove_draft_ids(list, ids)
         end)
-      end,
-    })
+        util.notify(("Discarded %s"):format(plural(n, "pending comment")))
+      end
+    elseif #v.drafts > 0 then
+      submit_with_drafts(v, choice)
+    else
+      submit_plain(v, choice)
+    end
   end)
 end
 
@@ -925,8 +1285,12 @@ local function show_help()
     { "toggle_viewed", "Mark the file as viewed (folds it)" },
     { "open_local", "Open the file at this line in the local clone" },
     { "side_by_side", "Side-by-side diff of the file" },
-    { "comment", "Comment on the line or selection" },
-    { "review", "Approve, comment or request changes" },
+    {
+      "comment",
+      config.options.review.comment_mode == "single" and "Comment on the line or selection"
+        or "Add a pending comment on the line or selection (sent with the review)",
+    },
+    { "review", "Approve, comment or request changes (sends the pending comments)" },
     { "merge", "Merge: squash, merge commit or rebase" },
     { "overview", "Description and conversation" },
     { "browser", "Open in the browser" },

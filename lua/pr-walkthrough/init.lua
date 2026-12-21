@@ -15,6 +15,8 @@ local HIGHLIGHTS = {
   PrwInfo = { link = "Comment" },
   PrwComment = { link = "Comment" },
   PrwCommentAuthor = { link = "Special" },
+  PrwPending = { link = "DiagnosticWarn" },
+  PrwPendingBody = { link = "Comment" },
   PrwViewed = { link = "Comment" },
   PrwTitle = { link = "Title" },
   PrwSection = { link = "Title" },

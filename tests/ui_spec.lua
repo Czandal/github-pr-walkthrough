@@ -4,6 +4,7 @@ local config = require("pr-walkthrough.config")
 local prw = require("pr-walkthrough")
 local review = require("pr-walkthrough.ui.review")
 local ai = require("pr-walkthrough.ai")
+local drafts = require("pr-walkthrough.drafts")
 
 local log_path = vim.env.PRW_TEST_LOG
 
@@ -70,6 +71,15 @@ end
 
 prw.setup({ repos = { roots = {} } })
 
+--- Post every comment right away, as before pending reviews.
+local function single_mode()
+  config.setup({ repos = { roots = {} }, review = { comment_mode = "single" } })
+end
+
+local function default_mode()
+  config.setup({ repos = { roots = {} } })
+end
+
 describe("pull request list", function()
   it("shows open pull requests grouped by reason", function()
     reset_log()
@@ -128,6 +138,7 @@ describe("pull request view", function()
   end)
 
   it("posts an inline comment on the line under the cursor", function()
+    single_mode()
     local v = open_pr()
     local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
     vim.api.nvim_win_set_cursor(0, { row, 0 })
@@ -147,10 +158,12 @@ describe("pull request view", function()
       line = 5,
       side = "RIGHT",
     }, payload)
+    default_mode()
     close_all_tabs()
   end)
 
   it("posts a multi-line comment from a visual selection", function()
+    single_mode()
     local v = open_pr()
     local first = find_row(buf_lines(v.diff_buf), "-  return x + 1")
     reset_log()
@@ -161,10 +174,12 @@ describe("pull request view", function()
     end, "post")
     local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
     eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })
+    default_mode()
     close_all_tabs()
   end)
 
   it("reopens the editor with the text when posting fails", function()
+    single_mode()
     local v = open_pr()
     local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
     vim.api.nvim_win_set_cursor(0, { row, 0 })
@@ -190,10 +205,12 @@ describe("pull request view", function()
     vim.fn.maparg("q", "n", false, true).callback()
     vim.fn.confirm = confirm
     eq("", vim.api.nvim_win_get_config(0).relative)
+    default_mode()
     close_all_tabs()
   end)
 
   it("comments on a visual selection made with keys, and keeps v for visual mode", function()
+    single_mode()
     local v = open_pr()
     eq("", vim.fn.maparg("v", "n"), "v must stay visual mode")
     local first = find_row(buf_lines(v.diff_buf), "-  return x + 1")
@@ -209,6 +226,7 @@ describe("pull request view", function()
     end, "post")
     local payload = vim.json.decode(calls("gh\tapi\t--method\tPOST")[1].stdin)
     eq({ 4, "LEFT", 4, "RIGHT" }, { payload.start_line, payload.start_side, payload.line, payload.side })
+    default_mode()
     close_all_tabs()
   end)
 
@@ -322,6 +340,347 @@ describe("pull request view", function()
     truthy(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(wins[1])):find("@ccccccc/src/app.lua", 1, true))
     eq(1, #calls("gh\tapi\trepos/octo/app/compare/"))
     truthy(v.merge_base)
+    close_all_tabs()
+  end)
+end)
+
+describe("pending review", function()
+  local REVIEWS = "gh\tapi\t--method\tPOST\trepos/octo/app/pulls/12/reviews"
+  local HEAD = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+  local queue = {}
+  local real_select = vim.ui.select
+
+  local function fresh_pr()
+    queue = {}
+    vim.ui.select = real_select
+    close_all_tabs()
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    default_mode()
+    drafts.save("https://github.com/octo/app/pull/12", {})
+    return open_pr()
+  end
+
+  local function virt_texts(buf)
+    local out = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+      for _, vl in ipairs(m[4].virt_lines or {}) do
+        out[#out + 1] = vl[1][1]
+      end
+    end
+    return out
+  end
+
+  local function add_draft(v, text, row, range)
+    if row then
+      vim.api.nvim_win_set_cursor(0, { row, 0 })
+    end
+    local before = #v.drafts
+    review.action("comment", range)
+    submit_float(text)
+    wait_for(function()
+      return #v.drafts == before + 1
+    end, "draft added")
+  end
+
+  --- Answer the next vim.ui.select calls, in order, with the item for which pick(item, opts) is true.
+  local function stub_select(pick)
+    queue[#queue + 1] = pick
+    vim.ui.select = function(items, opts, cb)
+      local next_pick = table.remove(queue, 1)
+      if #queue == 0 then
+        vim.ui.select = real_select
+      end
+      for _, item in ipairs(items) do
+        if next_pick(item, opts) then
+          return cb(item)
+        end
+      end
+      error("no matching choice in " .. vim.inspect(items))
+    end
+  end
+
+  it("keeps comments as pending and sends them with the review in one request", function()
+    local v = fresh_pr()
+    local lines = buf_lines(v.diff_buf)
+    reset_log()
+    add_draft(v, "Consider a guard\nfor negative steps", find_row(lines, "+  return x + step"))
+    local first = find_row(lines, "-  return x + 1")
+    add_draft(v, "Range comment", nil, { first, first + 2 })
+    eq(0, #calls("gh\tapi\t--method\tPOST"), "nothing is posted before the review")
+    local virt = virt_texts(v.diff_buf)
+    truthy(has(virt, "▍✎ pending comment"), vim.inspect(virt))
+    truthy(has(virt, "▍    for negative steps"))
+    truthy(has(virt, "▍✎ pending comment · lines old 4–new 4"))
+    truthy(table.concat(buf_lines(v.files_buf), "\n"):find("✎ 2 pending comments · R submits", 1, true))
+
+    stub_select(function(item, opts)
+      truthy(opts.prompt:find("with 2 pending comments", 1, true), opts.prompt)
+      return item == "comment"
+    end)
+    review.action("review")
+    submit_float("")
+    wait_for(function()
+      return #calls(REVIEWS) > 0
+    end, "review request")
+    local call = calls(REVIEWS)[1]
+    eq({ "gh", "api", "--method", "POST", "repos/octo/app/pulls/12/reviews", "--input", "-" }, call.args)
+    eq({
+      commit_id = HEAD,
+      event = "COMMENT",
+      comments = {
+        { body = "Consider a guard\nfor negative steps", path = "src/app.lua", line = 5, side = "RIGHT" },
+        { body = "Range comment", path = "src/app.lua", line = 4, side = "RIGHT", start_line = 4, start_side = "LEFT" },
+      },
+    }, vim.json.decode(call.stdin))
+    eq(0, #calls("gh\tpr\treview"))
+    eq(0, #calls("gh\tapi\t--method\tPOST\trepos/octo/app/pulls/12/comments"))
+    wait_for(function()
+      return #v.drafts == 0
+    end, "drafts cleared")
+    eq({}, drafts.load(v.pr.key), "submitted drafts are removed from disk")
+    wait_for(function()
+      return not v.loading and #calls("gh\tapi\t--paginate") > 0
+    end, "reload after the review")
+    truthy(not has(virt_texts(v.diff_buf), "▍✎ pending comment"))
+    truthy(not table.concat(buf_lines(v.files_buf), "\n"):find("pending", 1, true))
+    close_all_tabs()
+  end)
+
+  it("keeps the pending comments when GitHub refuses the review, then sends them with the message", function()
+    local v = fresh_pr()
+    add_draft(v, "Off by one", find_row(buf_lines(v.diff_buf), "+  step = step or 1"))
+    reset_log()
+    vim.env.PRW_FAKE_GH_FAIL = "pulls/12/reviews"
+    stub_select(function(item)
+      return item == "request_changes"
+    end)
+    review.action("review")
+    local editor = vim.api.nvim_get_current_buf()
+    submit_float("Please fix")
+    wait_for(function()
+      local buf = vim.api.nvim_get_current_buf()
+      return buf ~= editor and vim.api.nvim_win_get_config(0).relative ~= ""
+    end, "editor reopened")
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    eq({ "Please fix" }, buf_lines(vim.api.nvim_get_current_buf()))
+    eq(1, #v.drafts)
+    eq(1, #drafts.load(v.pr.key))
+    reset_log()
+    submit_float("Please fix")
+    wait_for(function()
+      return #calls(REVIEWS) > 0
+    end, "second attempt")
+    eq({
+      commit_id = HEAD,
+      event = "REQUEST_CHANGES",
+      body = "Please fix",
+      comments = { { body = "Off by one", path = "src/app.lua", line = 4, side = "RIGHT" } },
+    }, vim.json.decode(calls(REVIEWS)[1].stdin))
+    wait_for(function()
+      return #v.drafts == 0 and not v.loading
+    end, "drafts cleared")
+    close_all_tabs()
+  end)
+
+  it("edits, deletes, restores and discards pending comments", function()
+    local v = fresh_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    add_draft(v, "First", row)
+    -- Commenting again on that line offers to edit the pending comment.
+    stub_select(function(item)
+      return item.kind == "edit"
+    end)
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    review.action("comment")
+    eq({ "First" }, buf_lines(vim.api.nvim_get_current_buf()))
+    submit_float("Edited")
+    eq("Edited", v.drafts[1].body)
+
+    -- Pending comments survive closing the pull request.
+    close_all_tabs()
+    local again = open_pr()
+    truthy(again ~= v)
+    eq(1, #again.drafts)
+    eq("Edited", again.drafts[1].body)
+    truthy(has(virt_texts(again.diff_buf), "▍    Edited"))
+
+    -- Delete it from the same menu.
+    stub_select(function(item)
+      return item.kind == "delete"
+    end)
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    review.action("comment")
+    eq({}, again.drafts)
+    truthy(not has(virt_texts(again.diff_buf), "▍✎ pending comment"))
+
+    -- Discard all from the review menu (after confirming).
+    add_draft(again, "One", row)
+    add_draft(again, "Two", find_row(buf_lines(again.diff_buf), "+  step = step or 1"))
+    local confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+      return 1
+    end
+    stub_select(function(item)
+      return item == "discard"
+    end)
+    reset_log()
+    review.action("review")
+    vim.fn.confirm = confirm
+    eq({}, again.drafts)
+    eq({}, drafts.load(again.pr.key))
+    eq(0, #calls("gh\tapi\t--method\tPOST"))
+    close_all_tabs()
+  end)
+
+  it("follows unchanged lines to a new head and sends one commit per review", function()
+    local key = "https://github.com/octo/app/pull/12"
+    local OLD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    local function saved(id, path, line, text)
+      local d = drafts.new({ path = path, line = line, side = "RIGHT" }, "Note " .. id, OLD)
+      d.id, d.line_text = id, text
+      return d
+    end
+    close_all_tabs()
+    vim.env.PRW_FAKE_GH_FAIL = nil
+    queue = {}
+    default_mode()
+    -- Written on an older head: A's line reads the same on the current head, B's changed, C's file is gone.
+    drafts.save(key, {
+      saved("A", "src/app.lua", 5, "  return x + step"),
+      saved("B", "src/app.lua", 4, "  step = step or 2"),
+      saved("C", "gone.lua", 9, nil),
+    })
+    local v = open_pr()
+    eq(
+      { HEAD, OLD, OLD },
+      vim.tbl_map(function(d)
+        return d.commit_id
+      end, v.drafts)
+    )
+    eq(HEAD, drafts.load(key)[1].commit_id, "the move is saved")
+    local virt = virt_texts(v.diff_buf)
+    truthy(has(virt, "▍    Note A"))
+    truthy(not has(virt, "▍    Note B"), "a comment on a changed line is not drawn under other code")
+    local panel = vim.tbl_map(vim.trim, buf_lines(v.files_buf))
+    truthy(has(panel, "✎ 3 pending comments · R submits") and has(panel, "2 on an older commit"), vim.inspect(panel))
+
+    -- The list in the review menu reaches the comments that are not drawn.
+    local labels = {}
+    stub_select(function(item)
+      return item == "manage"
+    end)
+    stub_select(function(item, opts)
+      labels[#labels + 1] = opts.format_item(item)
+      return false
+    end)
+    pcall(review.action, "review")
+    eq(
+      { "src/app.lua:5 · Note A", "src/app.lua:4 · Note B (older commit)", "gone.lua:9 · Note C (older commit)" },
+      labels
+    )
+
+    -- One review refers to one commit: the head's comments go first, after asking; cancelling sends nothing.
+    local confirm = vim.fn.confirm
+    local asked
+    local answer = 2
+    vim.fn.confirm = function(msg)
+      asked = msg
+      return answer
+    end
+    reset_log()
+    stub_select(function(item)
+      return item == "comment"
+    end)
+    review.action("review")
+    truthy(asked and asked:find("2 pending comments were written on another commit", 1, true), asked)
+    eq(0, #calls(REVIEWS))
+    answer = 1
+    stub_select(function(item)
+      return item == "comment"
+    end)
+    review.action("review")
+    vim.fn.confirm = confirm
+    submit_float("")
+    wait_for(function()
+      return #calls(REVIEWS) > 0
+    end, "first review")
+    eq({
+      commit_id = HEAD,
+      event = "COMMENT",
+      comments = { { body = "Note A", path = "src/app.lua", line = 5, side = "RIGHT" } },
+    }, vim.json.decode(calls(REVIEWS)[1].stdin))
+    wait_for(function()
+      return #v.drafts == 2 and not v.loading
+    end, "the older comments stay pending")
+
+    -- What is left was written on the older head: it is sent against that commit.
+    reset_log()
+    stub_select(function(item)
+      return item == "comment"
+    end)
+    review.action("review")
+    submit_float("")
+    wait_for(function()
+      return #calls(REVIEWS) > 0
+    end, "second review")
+    eq({
+      commit_id = OLD,
+      event = "COMMENT",
+      comments = {
+        { body = "Note B", path = "src/app.lua", line = 4, side = "RIGHT" },
+        { body = "Note C", path = "gone.lua", line = 9, side = "RIGHT" },
+      },
+    }, vim.json.decode(calls(REVIEWS)[1].stdin))
+    wait_for(function()
+      return #v.drafts == 0 and not v.loading
+    end, "submitted")
+    close_all_tabs()
+  end)
+
+  it("never drops drafts another view saved meanwhile", function()
+    local key = "https://github.com/octo/app/pull/12"
+    local v = fresh_pr()
+    local row = find_row(buf_lines(v.diff_buf), "+  return x + step")
+    add_draft(v, "Mine", row)
+    -- Another editor adds one to the same pull request.
+    local other = drafts.new({ path = "src/app.lua", line = 4, side = "RIGHT" }, "Theirs", HEAD)
+    drafts.update(key, function(list)
+      table.insert(list, other)
+    end)
+    vim.api.nvim_win_set_cursor(0, { find_row(buf_lines(v.diff_buf), "+function M.run(x, step)"), 0 })
+    review.action("comment")
+    submit_float("Mine too")
+    eq(
+      { "Mine", "Theirs", "Mine too" },
+      vim.tbl_map(function(d)
+        return d.body
+      end, drafts.load(key))
+    )
+    eq(3, #v.drafts)
+    drafts.save(key, {})
+    close_all_tabs()
+  end)
+
+  it("approves with pending comments and no message", function()
+    local v = fresh_pr()
+    add_draft(v, "Nice", find_row(buf_lines(v.diff_buf), "+  return x + step"))
+    reset_log()
+    stub_select(function(item)
+      return item == "approve"
+    end)
+    review.action("review")
+    submit_float("")
+    wait_for(function()
+      return #calls(REVIEWS) > 0
+    end, "review request")
+    local payload = vim.json.decode(calls(REVIEWS)[1].stdin)
+    eq("APPROVE", payload.event)
+    eq(nil, payload.body)
+    eq(1, #payload.comments)
+    wait_for(function()
+      return not v.loading
+    end, "reload")
     close_all_tabs()
   end)
 end)
