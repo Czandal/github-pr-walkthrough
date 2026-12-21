@@ -21,6 +21,7 @@ M.STATUS_ICON = { added = "A", deleted = "D", modified = "M", renamed = "R" }
 ---@field marks PrwMark[]
 ---@field outdated table<integer, integer> file index -> outdated comment count
 ---@field threads table<integer, table[]> 1-based buffer line -> review threads shown under it
+---@field pending_rows table<integer, PrwDraft[]> 1-based buffer line -> pending comments shown below it
 
 local function digits(n)
   return #tostring(math.max(n, 1))
@@ -104,19 +105,55 @@ local function comment_virt_lines(threads, age, states)
   return out
 end
 
----@param files PrwFile[]
+--- Virtual lines of pending (not yet submitted) review comments.
+---@param list PrwDraft[]
+local function pending_virt_lines(list)
+  local out = {}
+  for _, d in ipairs(list) do
+    local head_text = "▍✎ pending comment"
+    if d.start_line then
+      local sides = d.start_side ~= d.side
+      head_text = head_text
+        .. (" · lines %s%d–%s%d"):format(
+          sides and (d.start_side == "LEFT" and "old " or "new ") or "",
+          d.start_line,
+          sides and (d.side == "LEFT" and "old " or "new ") or "",
+          d.line
+        )
+    end
+    out[#out + 1] = { { head_text, "PrwPending" } }
+    for _, l in ipairs(vim.split(d.body or "", "\r?\n")) do
+      out[#out + 1] = { { "▍    " .. l, "PrwPendingBody" } }
+    end
+  end
+  return out
+end
+
 ---@class PrwRenderOpts
----@field comments table[]|nil
+---@field comments table[]|nil review comments from the API
 ---@field threads table<integer, PrwThreadState>|nil review thread states by first comment id
+---@field pending PrwDraft[]|nil comments of the pending review
+---@field head string|nil head commit of the pull request; pending comments written on another one are not drawn,
+--- since their line numbers refer to another version of the files
 ---@field viewed table<string, boolean>|nil
 ---@field age fun(iso: string): string|nil
 
+---@param files PrwFile[]
 ---@param opts PrwRenderOpts|nil
 ---@return PrwRendered
 function M.render(files, opts)
   opts = opts or {}
   local viewed = opts.viewed or {}
   local threads, outdated_by_path, file_threads = M.index_comments(opts.comments)
+  local pending, pending_by_path = {}, {}
+  for _, d in ipairs(opts.pending or {}) do
+    if not opts.head or d.commit_id == opts.head then
+      local key = table.concat({ d.path, d.side, tostring(d.line) }, "\0")
+      pending[key] = pending[key] or {}
+      table.insert(pending[key], d)
+      pending_by_path[d.path] = (pending_by_path[d.path] or 0) + 1
+    end
+  end
 
   local max_line = 1
   for _, f in ipairs(files) do
@@ -127,7 +164,16 @@ function M.render(files, opts)
   local w = digits(max_line)
   local blank_gutter = string.rep(" ", w * 2 + 1) .. " │"
 
-  local r = { lines = {}, rows = {}, file_rows = {}, hunk_rows = {}, marks = {}, outdated = {}, threads = {} }
+  local r = {
+    lines = {},
+    rows = {},
+    file_rows = {},
+    hunk_rows = {},
+    marks = {},
+    outdated = {},
+    threads = {},
+    pending_rows = {},
+  }
   local function add(text, info)
     r.lines[#r.lines + 1] = text
     r.rows[#r.rows + 1] = info
@@ -151,6 +197,9 @@ function M.render(files, opts)
     if outdated > 0 then
       r.outdated[fi] = outdated
       stats[#stats + 1] = { ("  · %d outdated comment%s"):format(outdated, outdated == 1 and "" or "s"), "PrwComment" }
+    end
+    if pending_by_path[f.path] then
+      stats[#stats + 1] = { ("  · %d pending"):format(pending_by_path[f.path]), "PrwPending" }
     end
     mark(row, { line_hl_group = "PrwFileHeader", virt_text = stats, virt_text_pos = "eol" })
     if file_threads[f.path] then
@@ -187,19 +236,33 @@ function M.render(files, opts)
           virt_text = { { gutter, "PrwLineNr" } },
           virt_text_pos = "inline",
         })
-        local key
+        local key, left_key
         if dl.kind == "-" then
           key = table.concat({ f.path, "LEFT", tostring(dl.old) }, "\0")
         elseif dl.kind == "+" or dl.kind == " " then
           key = table.concat({ f.path, "RIGHT", tostring(dl.new) }, "\0")
+          if dl.kind == " " then
+            left_key = table.concat({ f.path, "LEFT", tostring(dl.old) }, "\0")
+          end
         end
         local t = key and threads[key]
-        if t == nil and dl.kind == " " then
-          t = threads[table.concat({ f.path, "LEFT", tostring(dl.old) }, "\0")]
+        if t == nil and left_key then
+          t = threads[left_key]
         end
-        if t then
-          r.threads[lrow] = t
-          mark(lrow, { virt_lines = comment_virt_lines(t, opts.age, opts.threads) })
+        local p = key and pending[key]
+        if left_key and pending[left_key] then
+          p = vim.list_extend(vim.list_extend({}, p or {}), pending[left_key])
+        end
+        if t or p then
+          local vl = t and comment_virt_lines(t, opts.age, opts.threads) or {}
+          if t then
+            r.threads[lrow] = t
+          end
+          if p then
+            vim.list_extend(vl, pending_virt_lines(p))
+            r.pending_rows[lrow] = p
+          end
+          mark(lrow, { virt_lines = vl })
         end
       end
     end
@@ -208,6 +271,28 @@ function M.render(files, opts)
     add("This pull request has no changed files.", { type = "info", file = 0 })
   end
   return r
+end
+
+--- Text of a line of the diff (without the +/-/space marker), or nil when the diff does not show it.
+---@param files PrwFile[]
+---@param path string
+---@param side "LEFT"|"RIGHT"
+---@param line integer
+---@return string|nil text, integer|nil hunk index of the hunk showing it
+function M.line_text(files, path, side, line)
+  for _, f in ipairs(files) do
+    if f.path == path then
+      for hi, h in ipairs(f.hunks) do
+        for _, dl in ipairs(h.lines) do
+          local n = side == "LEFT" and dl.kind ~= "+" and dl.old or side == "RIGHT" and dl.kind ~= "-" and dl.new
+          if n == line and dl.kind ~= "\\" then
+            return dl.text:sub(2), hi
+          end
+        end
+      end
+    end
+  end
+  return nil
 end
 
 --- Index of the file shown at a buffer line (1-based), or nil.

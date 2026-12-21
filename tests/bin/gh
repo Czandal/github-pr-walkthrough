@@ -6,7 +6,8 @@ fx="$here/fixtures"
 log="${PRW_TEST_LOG:?}"
 stdin=""
 if [ ! -t 0 ]; then stdin="$(cat)"; fi
-# One write per call, so concurrent calls do not interleave. Newlines in arguments and stdin become \r.
+# One write per call, so concurrent calls do not interleave and a test polling the log never sees
+# the arguments without their stdin. Newlines in arguments and stdin become \r.
 entry="gh"
 for a in "$@"; do entry+=$'\t'"${a//$'\n'/$'\r'}"; done
 entry+=$'\n'
@@ -32,6 +33,7 @@ case "$*" in
   "pr review 12 -R octo/app"*) echo "reviewed" ;;
   "api --method POST repos/octo/app/pulls/12/comments/"*"/replies"*) echo '{"id":202}' ;;
   "api --method POST repos/octo/app/pulls/12/comments"*) echo '{"id":201}' ;;
+  "api --method POST repos/octo/app/pulls/12/reviews --input -") echo '{"id":301,"state":"COMMENTED"}' ;;
   "api graphql --paginate -f query="*) cat "$fx/threads.ndjson" ;;
   "api graphql -f query=mutation"*unresolveReviewThread*)
     printf '{"data":{"unresolveReviewThread":{"thread":{"id":"%s","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"viewerCanReply":true}}}}\n' "$thread_id" ;;
