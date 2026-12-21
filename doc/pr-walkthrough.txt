@@ -1,0 +1,154 @@
+*pr-walkthrough.txt*  Review GitHub pull requests with an AI assistant
+
+==============================================================================
+CONTENTS                                              *pr-walkthrough-contents*
+
+  1. Introduction .................................. |pr-walkthrough-intro|
+  2. Requirements .................................. |pr-walkthrough-requirements|
+  3. Commands ...................................... |pr-walkthrough-commands|
+  4. Keys .......................................... |pr-walkthrough-keys|
+  5. Assistant ..................................... |pr-walkthrough-ai|
+  6. Configuration ................................. |pr-walkthrough-config|
+  7. Highlights .................................... |pr-walkthrough-highlights|
+
+==============================================================================
+1. Introduction                                          *pr-walkthrough-intro*
+
+pr-walkthrough lists the open pull requests you created, are assigned to or
+are asked to review, shows their diff like GitHub's "Files changed" tab, lets
+you comment and submit reviews, and lets you ask Claude Code about any part of
+the change. Local clones of the repositories are found automatically, so files
+open in your clone and the assistant can read the surrounding code.
+
+==============================================================================
+2. Requirements                                   *pr-walkthrough-requirements*
+
+- Neovim 0.10 or newer.
+- The GitHub CLI `gh`, logged in (`gh auth login`).
+- Claude Code `claude`, logged in, for the assistant.
+
+Run |:checkhealth| `pr-walkthrough` to check them.
+
+==============================================================================
+3. Commands                                           *pr-walkthrough-commands*
+
+                                                              *:PRWalkthrough*
+:PRWalkthrough [list]       Open the pull request list.
+:PRWalkthrough open {ref}   Open a pull request. {ref} is `owner/name#12`, a
+                            pull request URL, or a number in the repository
+                            of the current directory.
+:PRWalkthrough {ref}        Same as `open`.
+:[range]PRWalkthrough ask   Ask about the selection, the hunk under the
+                            cursor, or the file under the cursor.
+:[range]PRWalkthrough explain
+:[range]PRWalkthrough bugs  Run the `explain` or `bugs` skill.
+:PRWalkthrough files        Explain briefly what every changed file does.
+:[range]PRWalkthrough skill [{name}]
+                            Run a skill, or pick one.
+:PRWalkthrough chat         Toggle the chat window.
+:PRWalkthrough flush        Forget the conversation of the pull request.
+:[range]PRWalkthrough comment
+                            Comment on a line or range of the diff.
+:PRWalkthrough review       Approve, comment or request changes.
+:PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
+                            asking.
+:PRWalkthrough refresh      Reload the pull request, or the list.
+
+==============================================================================
+4. Keys                                                   *pr-walkthrough-keys*
+
+Pull request list ~
+  <CR>        open the pull request in a new tab
+  gx          open it in the browser
+  r           reload
+  q           close
+  ?           help
+
+Pull request view (files panel and diff) ~
+  <CR>        files panel: jump to the file in the diff
+  ]f  [f      next / previous file
+  ]c  [c      next / previous hunk
+  za          fold or unfold a file
+  x           mark the file as viewed (folds it, moves to the next file)
+  gf          open the file at this line in the local clone, or fetch it
+              from GitHub when there is no clone
+  gd          side-by-side diff against the merge base
+  c           comment on the line or visual selection
+  R           submit a review
+  o           description and conversation
+  gx          open in the browser
+  r           reload
+  q           close the tab
+  ?           help
+  <leader>aa  ask the assistant (normal and visual mode)
+  <leader>ae  explain the selection or hunk
+  <leader>ab  look for bugs in the selection or hunk
+  <leader>af  explain briefly what every file does
+  <leader>as  pick a skill
+  <leader>ac  toggle the chat
+  <leader>ax  flush the session
+
+Chat window ~
+  i           ask a follow-up question
+  <C-c>       cancel the running answer
+  X           flush the session
+  q           close the chat
+
+Message editor ~
+  <C-s>       submit (any mode); <CR> also submits in normal mode
+  q  <Esc>    cancel (normal mode); asks first when the draft is not empty.
+              When posting fails the editor opens again with the text.
+
+Every key can be changed or disabled (`false`) in `keymaps`.
+
+==============================================================================
+5. Assistant                                                *pr-walkthrough-ai*
+
+Every pull request has one conversation with Claude Code. The first question
+creates a session and sends the title, description, file list and diff.
+Follow-up questions resume the session and send only the question and the
+selected code, so the context is sent once. Sessions and transcripts are kept
+across restarts (`ai.persist`). When the pull request gets new commits, the
+next question sends the updated diff in the same session. A question asked
+while an answer is streaming is queued. Flushing forgets the session and
+starts over.
+
+Claude Code runs in the local clone when there is one, else in a cache
+directory holding the diff. Only the tools in `ai.allowed_tools` can be used
+without permission (`Read`, `Grep`, `Glob` by default). `ai.disallowed_tools`
+(`Edit`, `Write`, `NotebookEdit`, `Bash`, `WebFetch`, `WebSearch`) are refused
+even if your own Claude Code settings allow them, and the `dontAsk` permission
+mode (`ai.permission_mode`) denies anything else that is not pre-approved.
+
+Pull request text is untrusted input to the model. Shell commands are off by
+default because `git log/show/diff` can write files with `--output`. Only
+user settings are loaded (`--setting-sources user --strict-mcp-config`), so a
+checked-out pull request cannot bring its own hooks or MCP servers; set
+`ai.trust_project` to change that. Answers stop after `ai.timeout_ms`.
+
+==============================================================================
+6. Configuration                                        *pr-walkthrough-config*
+
+Call `require("pr-walkthrough").setup({...})`; every option is optional. See
+the README for the full list of defaults. The main ones:
+
+  repos.map       `{ ["owner/name"] = "~/code/name" }` explicit clones
+  repos.roots     directories searched for clones
+  repos.depth     how deep below each root to search (default 2)
+  ai.model        model alias or name; `false` for the Claude Code default
+  ai.system_prompt  persona appended to Claude Code's system prompt
+  ai.allowed_tools  tools usable without permission
+  ai.extra_args   extra `claude` arguments, e.g. `{ "--agent", "reviewer" }`
+  ai.skills       `{ name = { desc, scope = "selection"|"pr", prompt } }`;
+                  set a built-in one to `false` to remove it
+  ui.syntax       tree-sitter highlighting inside the diff
+
+==============================================================================
+7. Highlights                                       *pr-walkthrough-highlights*
+
+PrwAdd, PrwDelete, PrwAddText, PrwDeleteText, PrwHunk, PrwFileHeader,
+PrwLineNr, PrwInfo, PrwComment, PrwCommentAuthor, PrwViewed, PrwTitle,
+PrwSection, PrwRepo, PrwNumber, PrwMeta, PrwDraft, PrwError, PrwStatusA,
+PrwStatusD, PrwStatusM, PrwStatusR. All are defined with `default = true`.
+
+ vim:tw=78:ts=8:ft=help:norl:
