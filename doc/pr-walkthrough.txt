@@ -16,9 +16,10 @@ CONTENTS                                              *pr-walkthrough-contents*
 
 pr-walkthrough lists the open pull requests you created, are assigned to or
 are asked to review, shows their diff like GitHub's "Files changed" tab, lets
-you comment and submit reviews, and lets you ask Claude Code about any part of
-the change. Local clones of the repositories are found automatically, so files
-open in your clone and the assistant can read the surrounding code.
+you comment, reply to and resolve review threads and submit reviews, and lets
+you ask Claude Code about any part of the change. Local clones of the
+repositories are found automatically, so files open in your clone and the
+assistant can read the surrounding code.
 
 ==============================================================================
 2. Requirements                                   *pr-walkthrough-requirements*
@@ -51,6 +52,10 @@ Run |:checkhealth| `pr-walkthrough` to check them.
                             Comment on a line or range of the diff. The
                             comment stays pending until you submit a review
                             (see |pr-walkthrough-pending|).
+:PRWalkthrough reply        Reply to the review thread on the line under
+                            the cursor (posted at once).
+:PRWalkthrough resolve      Resolve the review thread on the line under the
+                            cursor, or unresolve it when it is resolved.
 :PRWalkthrough review       Approve, comment or request changes, sending the
                             pending comments with the review.
 :PRWalkthrough checkout     Run `gh pr checkout` in the local clone, after
@@ -79,6 +84,8 @@ Pull request view (files panel and diff) ~
   gd          side-by-side diff against the merge base
   c           comment on the line or visual selection; on a line with a
               pending comment: edit or delete it, or add another
+  C           reply to the review thread under the line
+  gr          resolve the review thread under the line, or unresolve it
   R           submit a review with the pending comments, list them to
               edit or delete one, or discard them all
   o           description and conversation
